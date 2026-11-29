@@ -5,3 +5,4 @@ resources:
   - grafana-ingress.yaml
   - traefik-servicemonitor.yaml
   - dashboard-solidarytech-overview.yaml
+  - otel-collector

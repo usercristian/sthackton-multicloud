@@ -258,3 +258,37 @@ flowchart LR
 | 2 | OTel Collector recebe OTLP gRPC `4317` e HTTP `4318`; instrumentação dos serviços Python e Go | Métricas seguem para Prometheus e logs para Loki; melhora a observabilidade por aplicação sem substituir a coleta de infraestrutura. |
 | 3 | Alertas para HTTP 5xx, notificações Slack e Self-Healing por GitHub Actions | Regras customizadas consomem métricas da base; ações no cluster devem usar autorização temporária e revogável para TCP/6443. |
 | 4 | Datadog APM/Distributed Tracing e Jira Service Management | Exporter Datadog só será ativado nesta etapa; `DD_API_KEY` e outros tokens devem permanecer no OCI Vault. |
+
+## 8. Passo 2, Etapa A: OpenTelemetry Collector
+
+A Etapa A provisiona apenas a infraestrutura do Collector; os microsserviços ainda não enviam OTLP. Os manifestos ficam em [`k8s/observability/otel-collector/`](../k8s/observability/otel-collector/) e são aplicados pela mesma Application ArgoCD, via `kustomization.yaml` de `k8s/observability/`.
+
+```mermaid
+flowchart LR
+    APP["Serviços instrumentados (Etapa B)"]
+    SVC["Service otel-collector<br/>4317 gRPC / 4318 HTTP"]
+    COL["OTel Collector<br/>memory_limiter, k8sattributes, batch"]
+    PROM["Prometheus<br/>ServiceMonitor na porta 8889"]
+    LOKI["Loki /otlp"]
+    DBG["Exporter debug<br/>saída do próprio Pod"]
+    APP -->|OTLP| SVC --> COL
+    COL -->|métricas| PROM
+    COL -->|logs| LOKI
+    COL -->|traces| DBG
+```
+
+| Item | Configuração |
+|---|---|
+| Imagem | `otel/opentelemetry-collector-contrib:0.114.0`, multi-arch, com `nodeSelector` ARM64 |
+| Execução | Deployment com 1 réplica em modo gateway; `k8sattributes` associa telemetria aos Pods pelo IP da conexão ou por `k8s.pod.ip`/`k8s.pod.uid` |
+| RBAC | ClusterRole somente leitura (`get`, `list`, `watch`) em `pods`, `namespaces`, `nodes` e `replicasets` |
+| Métricas | Exporter `prometheus` em `0.0.0.0:8889`, prefixo `solidarytech_otel`, atributos de recurso convertidos em labels; raspado a cada 30s |
+| Logs | Exporter `otlphttp/loki` para `http://loki.observability.svc.cluster.local:3100/otlp` |
+| Traces | Exporter `debug` (`verbosity: basic`), sem backend de armazenamento até o Passo 4 |
+| Saúde | Extensão `health_check` em `0.0.0.0:13133`, usada pelas probes |
+
+Limites de memória em três camadas: o container tem limite de 256Mi; `GOMEMLIMIT=190MiB` faz o runtime Go intensificar a coleta de lixo antes desse teto; e `memory_limiter` (primeiro processor de todos os pipelines, `limit_mib: 160`, `spike_limit_mib: 35`) passa a recusar dados acima de 125MiB e força GC ao atingir 160MiB, devolvendo erro aos clientes em vez de o Pod ser encerrado por OOM.
+
+Prevenção de duplicidade de logs: na Etapa A, os logs de `solidarytech` continuam coletados pelo Alloy a partir de `/var/log/pods`, com o label `namespace`. Logs recebidos via OTLP chegam ao Loki com labels derivados de atributos de recurso (por exemplo, `k8s_namespace_name` e `service_name`), portanto as duas origens permanecem distinguíveis por consulta. Na Etapa B, ao instrumentar os microsserviços, `solidarytech` será removido do Alloy para que cada linha de log de aplicação tenha uma única origem.
+
+Observação operacional: o ConfigMap não possui sufixo de hash; após alterar a configuração do Collector, é necessário reiniciar o Deployment para que ela seja recarregada.
