@@ -58,7 +58,7 @@ flowchart LR
 | kube-state-metrics | Expõe métricas sobre o estado de objetos Kubernetes, como nós, Pods e workloads. |
 | prometheus-node-exporter | Expõe métricas do sistema operacional do nó ARM64. |
 | Loki | Instância `SingleBinary`, uma réplica, armazenamento local efêmero e retenção configurada de 48 horas. |
-| Grafana Alloy | DaemonSet que lê logs de `/var/log/pods` nos namespaces `solidarytech`, `traefik` e `argocd`, adiciona labels `namespace`, `pod` e `container`, e os envia ao Loki. |
+| Grafana Alloy | DaemonSet que lê logs de `/var/log/pods` nos namespaces `solidarytech`, `traefik` e `argocd` (o bloco `file_match { enabled = true }` em `loki.source.file` expande os globs de `__path__`), adiciona labels `namespace`, `pod` e `container`, e os envia ao Loki. |
 | ServiceMonitor `traefik` | Seleciona o Service Traefik no namespace `traefik` e coleta `/metrics` pela porta nomeada `metrics`, configurada para a porta 9100. |
 
 O Traefik habilita labels de entrypoint. A configuração versionada não habilita explicitamente labels de serviço; portanto, métricas de tráfego por entrypoint são a referência garantida pelo dashboard. Métricas HTTP individuais por microsserviço dependem de a série e o label de serviço serem efetivamente expostos ou da instrumentação planejada no Passo 2.

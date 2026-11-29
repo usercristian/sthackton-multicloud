@@ -67,6 +67,10 @@ alloy:
       loki.source.file "pod_logs" {
         targets    = discovery.relabel.pod_logs.output
         forward_to = [loki.process.pod_logs.receiver]
+
+        file_match {
+          enabled = true
+        }
       }
 
       loki.process "pod_logs" {
