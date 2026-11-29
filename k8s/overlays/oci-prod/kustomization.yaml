@@ -16,10 +16,10 @@ generatorOptions:
 images:
   - name: gru.ocir.io/grqecn36frj4/solidarytech/ngo-service
     newName: gru.ocir.io/grqecn36frj4/solidarytech/ngo-service
-    newTag: 00321718d056a91d15303625e1acf810f3a9c1e0
+    newTag: 6d738c4f9c3c272059da66a37d516857d094b9e7
   - name: gru.ocir.io/grqecn36frj4/solidarytech/donation-service
     newName: gru.ocir.io/grqecn36frj4/solidarytech/donation-service
-    newTag: 32d4b66cbdb62345a3a21699abeef006f5a24125
+    newTag: 6d738c4f9c3c272059da66a37d516857d094b9e7
   - name: gru.ocir.io/grqecn36frj4/solidarytech/volunteer-service
     newName: gru.ocir.io/grqecn36frj4/solidarytech/volunteer-service
-    newTag: 00321718d056a91d15303625e1acf810f3a9c1e0
+    newTag: 6d738c4f9c3c272059da66a37d516857d094b9e7
