@@ -322,7 +322,7 @@ data:
           },
           "targets": [
             {
-              "expr": "{namespace=\"solidarytech\"}",
+              "expr": "{k8s_namespace_name=\"solidarytech\"}",
               "refId": "A"
             }
           ],

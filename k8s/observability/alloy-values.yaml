@@ -22,7 +22,7 @@ alloy:
         role = "pod"
 
         namespaces {
-          names = ["solidarytech", "traefik", "argocd"]
+          names = ["traefik", "argocd"]
         }
       }
 
@@ -32,7 +32,7 @@ alloy:
         rule {
           source_labels = ["__meta_kubernetes_namespace"]
           action        = "keep"
-          regex         = "solidarytech|traefik|argocd"
+          regex         = "traefik|argocd"
         }
 
         rule {
