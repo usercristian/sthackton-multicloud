@@ -30,7 +30,7 @@ spec:
       containers:
         - name: otel-collector
           # Official multi-arch image (linux/amd64 and linux/arm64), pinned.
-          image: otel/opentelemetry-collector-contrib:0.114.0
+          image: docker.io/otel/opentelemetry-collector-contrib:0.114.0
           imagePullPolicy: IfNotPresent
           args:
             - --config=/conf/config.yaml
