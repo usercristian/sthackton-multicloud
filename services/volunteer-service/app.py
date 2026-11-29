@@ -7,12 +7,14 @@ import boto3
 from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import telemetry
+
 log = logging.getLogger(__name__)
 
 load_dotenv()
 
 app = Flask(__name__)
+telemetry.init(app)
 
 AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
 DYNAMODB_TABLE = os.getenv("AWS_DYNAMODB_TABLE")

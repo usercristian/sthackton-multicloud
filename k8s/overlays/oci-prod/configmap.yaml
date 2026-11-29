@@ -8,3 +8,6 @@ data:
   VOLUNTEER_PORT: "8083"
   AWS_REGION: us-east-1
   AWS_DYNAMODB_TABLE: solidarytech-volunteers
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability.svc.cluster.local:4318"
+  OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf"
+  OTEL_RESOURCE_ATTRIBUTES: "deployment.environment=oci-prod"

@@ -36,6 +36,32 @@ spec:
                 secretKeyRef:
                   name: solidarytech-db-secret
                   key: DONATION_DATABASE_URL
+            # OpenTelemetry. Environment-specific keys are optional: without
+            # OTEL_EXPORTER_OTLP_ENDPOINT the service runs in no-op mode.
+            - name: OTEL_SERVICE_NAME
+              value: "donation-service"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: solidarytech-config
+                  key: OTEL_EXPORTER_OTLP_ENDPOINT
+                  optional: true
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              valueFrom:
+                configMapKeyRef:
+                  name: solidarytech-config
+                  key: OTEL_EXPORTER_OTLP_PROTOCOL
+                  optional: true
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: solidarytech-config
+                  key: OTEL_RESOURCE_ATTRIBUTES
+                  optional: true
           livenessProbe:
             httpGet:
               path: /health

@@ -23,4 +23,4 @@ USER appuser
 
 EXPOSE 8083
 
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT} --workers 2 --threads 2 --access-logfile - app:app"]
+CMD ["sh", "-c", "gunicorn -c gunicorn.conf.py --bind 0.0.0.0:${PORT} --workers 2 --threads 2 --access-logfile - app:app"]

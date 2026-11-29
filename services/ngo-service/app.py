@@ -7,12 +7,14 @@ from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 import logging
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import telemetry
+
 log = logging.getLogger(__name__)
 
 load_dotenv()
 
 app = Flask(__name__)
+telemetry.init(app)
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:

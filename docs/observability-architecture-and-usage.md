@@ -2,7 +2,7 @@
 
 ## 1. Escopo e estado da validação
 
-Este guia descreve a configuração do Passo 1 do ACP-002 presente no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik no namespace `observability`.
+Este guia descreve a configuração dos Passos 1 e 2 do ACP-002 presente no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik no namespace `observability` (Passo 1), e o OpenTelemetry Collector com a instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9).
 
 Os manifests e charts foram renderizados localmente. A implantação, os pods, os targets e a saúde dos recursos no OKE não foram verificados nesta atualização; não se deve interpretar a configuração versionada como confirmação de que o cluster está operacional.
 
@@ -43,7 +43,7 @@ flowchart LR
     KUBELET -->|métricas dos containers| PROM
     PROM -->|scrape via ServiceMonitor| TRAEFIK
     SM -->|seleciona métricas na porta 9100| TRAEFIK
-    ALLOY -->|lê logs dos namespaces solidarytech, traefik e argocd| PODLOGS
+    ALLOY -->|lê logs dos namespaces traefik e argocd| PODLOGS
     PODLOGS --> ALLOY
     ALLOY -->|envia logs| LOKI
     PROM --> GRAF
@@ -58,10 +58,10 @@ flowchart LR
 | kube-state-metrics | Expõe métricas sobre o estado de objetos Kubernetes, como nós, Pods e workloads. |
 | prometheus-node-exporter | Expõe métricas do sistema operacional do nó ARM64. |
 | Loki | Instância `SingleBinary`, uma réplica, armazenamento local efêmero e retenção configurada de 48 horas. |
-| Grafana Alloy | DaemonSet que lê logs de `/var/log/pods` nos namespaces `solidarytech`, `traefik` e `argocd` (o bloco `file_match { enabled = true }` em `loki.source.file` expande os globs de `__path__`), adiciona labels `namespace`, `pod` e `container`, e os envia ao Loki. |
+| Grafana Alloy | DaemonSet que lê logs de `/var/log/pods` nos namespaces `traefik` e `argocd` (o bloco `file_match { enabled = true }` em `loki.source.file` expande os globs de `__path__`), adiciona labels `namespace`, `pod` e `container`, e os envia ao Loki. Os logs de aplicação de `solidarytech` chegam ao Loki via OTLP (seção 9). |
 | ServiceMonitor `traefik` | Seleciona o Service Traefik no namespace `traefik` e coleta `/metrics` pela porta nomeada `metrics`, configurada para a porta 9100. |
 
-O Traefik habilita labels de entrypoint. A configuração versionada não habilita explicitamente labels de serviço; portanto, métricas de tráfego por entrypoint são a referência garantida pelo dashboard. Métricas HTTP individuais por microsserviço dependem de a série e o label de serviço serem efetivamente expostos ou da instrumentação planejada no Passo 2.
+O Traefik habilita labels de entrypoint. A configuração versionada não habilita explicitamente labels de serviço; portanto, métricas de tráfego por entrypoint são a referência garantida pelo dashboard. Métricas HTTP individuais por microsserviço vêm da instrumentação OpenTelemetry descrita na seção 9.
 
 ## 3. Orçamento FinOps e armazenamento efêmero
 
@@ -117,7 +117,7 @@ O dashboard provisionado como `SolidaryTech - Observability Overview` tem três 
 
 1. **Saúde e consumo do cluster ARM64:** estado Ready do nó, CPU/memória do nó e uso de CPU/memória dos Pods no namespace `solidarytech`.
 2. **Tráfego e erros observados pelo Traefik:** taxa de requests e taxa de respostas HTTP 5xx, agrupadas por entrypoint.
-3. **Logs recentes de `solidarytech`:** fluxo de logs do Loki filtrado pelo namespace.
+3. **Logs recentes de `solidarytech`:** fluxo de logs do Loki filtrado por `k8s_namespace_name="solidarytech"`, label criado na ingestão OTLP a partir do atributo `k8s.namespace.name` adicionado pelo processor `k8sattributes`.
 
 No Grafana, abra **Explore**, selecione Prometheus ou Loki e execute as consultas abaixo. As métricas só retornarão séries quando os respectivos targets estiverem ativos.
 
@@ -189,27 +189,35 @@ sum by (service) (
 )
 ```
 
-A consulta por serviço pode não retornar dados com a configuração atual, que habilita explicitamente labels de entrypoint, não de serviço. Para métricas HTTP geradas dentro da aplicação, a instrumentação OpenTelemetry está planejada para o Passo 2.
+A consulta por serviço pode não retornar dados com a configuração atual, que habilita explicitamente labels de entrypoint, não de serviço. Métricas HTTP geradas dentro da aplicação são expostas pelo Collector com o prefixo `solidarytech_otel_http_server_` e o label `service_name`. Os nomes diferem entre linguagens: a instrumentação Flask `0.50b0` usa as convenções HTTP anteriores (`http.server.duration`, em milissegundos), e o `otelhttp` Go usa as atuais (`http.server.request.duration`, em segundos). Confirme os nomes exatos em `/graph` do Prometheus antes de criar painéis.
 
 ### LogQL
 
-Todos os logs coletados de `solidarytech`:
+Todos os logs de aplicação de `solidarytech` (recebidos via OTLP):
 
 ```logql
-{namespace="solidarytech"}
+{k8s_namespace_name="solidarytech"}
 ```
 
-Logs de um Pod do `ngo-service`:
+Logs de um serviço específico:
 
 ```logql
-{namespace="solidarytech", pod=~"ngo-service-.*"}
+{service_name="ngo-service"}
 ```
 
-Linhas que aparentam conter erros:
+Registros com severidade de erro:
 
 ```logql
-{namespace="solidarytech"} |~ "(?i)(error|exception|panic)"
+{k8s_namespace_name="solidarytech"} | severity_text="ERROR"
 ```
+
+Logs de um trace específico (o `trace_id` também aparece nos logs JSON do stdout):
+
+```logql
+{k8s_namespace_name="solidarytech"} | trace_id="<trace_id>"
+```
+
+Logs de `traefik` e `argocd` continuam coletados pelo Alloy, com o label `namespace` (por exemplo, `{namespace="traefik"}`).
 
 ## 6. Checklist de diagnóstico
 
@@ -238,7 +246,7 @@ As consultas a seguir são exemplos de operação para um ambiente autorizado; n
    ```
 
    Abra `http://localhost:9090/targets`; não exponha o serviço Prometheus publicamente.
-6. Confirme que o DaemonSet Alloy tem um Pod Ready por nó, que o Pod Loki está Ready e que `{namespace="solidarytech"}` retorna logs recentes.
+6. Confirme que o DaemonSet Alloy tem um Pod Ready por nó, que o Pod Loki está Ready, que `{namespace="traefik"}` retorna logs recentes coletados pelo Alloy e que `{k8s_namespace_name="solidarytech"}` retorna logs recentes recebidos via OTLP.
 
 ## 7. Evolução planejada
 
@@ -261,11 +269,11 @@ flowchart LR
 
 ## 8. Passo 2, Etapa A: OpenTelemetry Collector
 
-A Etapa A provisiona apenas a infraestrutura do Collector; os microsserviços ainda não enviam OTLP. Os manifestos ficam em [`k8s/observability/otel-collector/`](../k8s/observability/otel-collector/) e são aplicados pela mesma Application ArgoCD, via `kustomization.yaml` de `k8s/observability/`.
+A Etapa A provisiona a infraestrutura do Collector; a instrumentação dos microsserviços está descrita na seção 9. Os manifestos ficam em [`k8s/observability/otel-collector/`](../k8s/observability/otel-collector/) e são aplicados pela mesma Application ArgoCD, via `kustomization.yaml` de `k8s/observability/`.
 
 ```mermaid
 flowchart LR
-    APP["Serviços instrumentados (Etapa B)"]
+    APP["ngo-service, volunteer-service e donation-service"]
     SVC["Service otel-collector<br/>4317 gRPC / 4318 HTTP"]
     COL["OTel Collector<br/>memory_limiter, k8sattributes, batch"]
     PROM["Prometheus<br/>ServiceMonitor na porta 8889"]
@@ -289,6 +297,60 @@ flowchart LR
 
 Limites de memória em três camadas: o container tem limite de 256Mi; `GOMEMLIMIT=190MiB` faz o runtime Go intensificar a coleta de lixo antes desse teto; e `memory_limiter` (primeiro processor de todos os pipelines, `limit_mib: 160`, `spike_limit_mib: 35`) passa a recusar dados acima de 125MiB e força GC ao atingir 160MiB, devolvendo erro aos clientes em vez de o Pod ser encerrado por OOM.
 
-Prevenção de duplicidade de logs: na Etapa A, os logs de `solidarytech` continuam coletados pelo Alloy a partir de `/var/log/pods`, com o label `namespace`. Logs recebidos via OTLP chegam ao Loki com labels derivados de atributos de recurso (por exemplo, `k8s_namespace_name` e `service_name`), portanto as duas origens permanecem distinguíveis por consulta. Na Etapa B, ao instrumentar os microsserviços, `solidarytech` será removido do Alloy para que cada linha de log de aplicação tenha uma única origem.
+Prevenção de duplicidade de logs: `solidarytech` foi removido da descoberta e do relabel do Alloy. Os logs de aplicação têm uma única origem (OTLP, labels como `k8s_namespace_name` e `service_name`), enquanto `traefik` e `argocd` continuam com a coleta por arquivo do Alloy (label `namespace`).
 
 Observação operacional: o ConfigMap não possui sufixo de hash; após alterar a configuração do Collector, é necessário reiniciar o Deployment para que ela seja recarregada.
+
+## 9. Passo 2, Etapa B: instrumentação OTLP dos microsserviços
+
+Os três microsserviços exportam traces, métricas e logs ao Collector por OTLP HTTP/Protobuf (`otel-collector.observability.svc.cluster.local:4318`, caminhos `/v1/traces`, `/v1/metrics` e `/v1/logs`). O `ngo-service` foi o piloto; `volunteer-service` e `donation-service` seguem o mesmo contrato. Em cada serviço, a integração com o SDK fica isolada em um módulo `telemetry`, e o restante da aplicação apenas inicializa e encerra a telemetria.
+
+### 9.1 Contrato comum
+
+| Aspecto | Comportamento em todos os serviços |
+|---|---|
+| Ativação | Somente quando `OTEL_EXPORTER_OTLP_ENDPOINT` está definido; sem ele (execução local), o serviço registra logs JSON no stdout e não cria exporters (modo no-op) |
+| Protocolo | Sempre HTTP/Protobuf; outro valor em `OTEL_EXPORTER_OTLP_PROTOCOL` gera aviso e é ignorado |
+| Recurso | `service.name` (`OTEL_SERVICE_NAME`), atributos de `OTEL_RESOURCE_ATTRIBUTES` (`deployment.environment=oci-prod`) lidos explicitamente, `k8s.pod.ip` (`POD_IP`) e `service.instance.id` (`<hostname>-<pid>`) |
+| HTTP | Spans e métricas para todas as rotas, exceto `/health`, para que as probes não gerem telemetria |
+| Logs | JSON no stdout com `timestamp`, `level`, `logger`, `message` e, durante um span ativo, `trace_id` e `span_id`; os mesmos registros são exportados via OTLP |
+| Encerramento | `force_flush`/`ForceFlush` e `shutdown`/`Shutdown` de cada provider em chamadas independentes; repetir o encerramento não tem efeito |
+| Credenciais | A telemetria não usa credenciais; `DATABASE_URL` e chaves AWS não são registradas em logs nem em atributos |
+
+Configuração Kubernetes: cada Deployment base define `OTEL_SERVICE_NAME` e `POD_IP` (downward API) e referencia `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` e `OTEL_RESOURCE_ATTRIBUTES` do ConfigMap `solidarytech-config` com `optional: true`. Os valores ficam no overlay `oci-prod`; um ambiente sem essas chaves executa os serviços em modo no-op.
+
+### 9.2 Serviços Python (`ngo-service` e `volunteer-service`)
+
+| Aspecto | Implementação |
+|---|---|
+| Dependências | `opentelemetry-api`, `opentelemetry-sdk` e `opentelemetry-exporter-otlp-proto-http` `1.29.0`; `opentelemetry-instrumentation-flask` `0.50b0`; `opentelemetry-instrumentation-psycopg2` `0.50b0` (`ngo-service`) ou `opentelemetry-instrumentation-botocore` `0.50b0` (`volunteer-service`) |
+| Inicialização | `telemetry.init(app)` logo após criar a aplicação Flask e antes de criar o pool PostgreSQL ou o recurso DynamoDB, pois as instrumentações precisam envolver essas bibliotecas antes do primeiro uso |
+| HTTP | `FlaskInstrumentor` com `excluded_urls=r"^.*/health$"` |
+| PostgreSQL (`ngo-service`) | `Psycopg2Instrumentor` com `enable_commenter=False`; os spans contêm o SQL com placeholders, sem valores dos parâmetros |
+| DynamoDB (`volunteer-service`) | `BotocoreInstrumentor`; os spans contêm a operação e a tabela, sem o conteúdo dos itens |
+
+Prevenção de recursão de logs: o envio OTLP usa `requests`/`urllib3`, o AWS SDK usa `botocore`/`urllib3`, e o próprio SDK registra falhas de exportação. Esses loggers (`urllib3`, `requests`, `botocore` no `volunteer-service` e `opentelemetry`) são elevados para `WARNING`, e um filtro impede que seus registros cheguem ao `LoggingHandler` OTLP; eles continuam visíveis no stdout. Assim, uma falha de exportação não gera novos logs para exportar.
+
+Isolamento pós-fork no Gunicorn: `gunicorn.conf.py` fixa `preload_app = False`. Cada worker importa `app.py` depois do `fork()`, criando suas próprias conexões e threads de exportação, que não sobreviveriam a um fork. O hook `worker_exit` chama `telemetry.shutdown()`.
+
+### 9.3 Serviço Go (`donation-service`)
+
+| Aspecto | Implementação |
+|---|---|
+| Dependências | `go.opentelemetry.io/otel`, `otel/trace`, `otel/sdk`, `otel/sdk/metric`, `otlptracehttp` e `otlpmetrichttp` `v1.46.0`; `otel/sdk/log` e `otlploghttp` `v0.22.0`; `contrib/instrumentation/net/http/otelhttp` `v0.71.0`; `contrib/bridges/otelslog` `v0.20.1`. São as versões mais recentes que declaram `go 1.25`, compatíveis com a imagem `golang:1.25.7` do Dockerfile |
+| Pacote | `telemetry.Init(ctx)` retorna uma função de encerramento idempotente; providers com `sdktrace.WithBatcher`, `sdkmetric.NewPeriodicReader` e `sdklog.NewBatchProcessor`; propagadores W3C `TraceContext` e `Baggage` |
+| HTTP | `otelhttp.NewHandler` envolve o `ServeMux`, com filtro que exclui `/health` e spans nomeados `<método> <caminho>` |
+| Logs | `log/slog` com handler JSON no stdout e bridge `otelslog` para OTLP; `trace_id` e `span_id` vêm de `trace.SpanContextFromContext`. A publicação SQS, executada em goroutine, mantém apenas o contexto do span para continuar correlacionada ao trace da requisição |
+| Encerramento | Em `SIGINT`/`SIGTERM`, o servidor HTTP finaliza as requisições em andamento e, em seguida, os providers são esvaziados e encerrados, cada um com timeout próprio de 5 segundos |
+
+Prevenção de recursão de logs em Go: `slog.SetDefault` também redireciona o pacote `log`. Por isso, o error handler global do OpenTelemetry escreve apenas no handler JSON do stdout e nunca no logger padrão, que encaminharia o erro de exportação ao exporter OTLP.
+
+O sinal de logs do OpenTelemetry Go ainda é pré-1.0 (`sdk/log` e `otlploghttp` `v0.x`); atualizações dessas dependências devem ser revisadas antes de serem aplicadas.
+
+### 9.4 Prometheus e Loki
+
+Cada worker Gunicorn e cada processo Go exporta métricas cumulativas próprias. `service.instance.id` diferencia esses processos e, com `resource_to_telemetry_conversion` habilitado no Collector, vira o label `service_instance_id`, evitando que séries de processos distintos se sobrescrevam. Cada reinício cria novas séries; agregue por `service_name` ou `k8s_pod_name` nas consultas.
+
+Os logs de aplicação de `solidarytech` passaram a ter uma única origem: OTLP -> Collector -> Loki (`/otlp`). O Alloy não coleta mais esse namespace. O painel `Logs em tempo real` consulta `{k8s_namespace_name="solidarytech"}`. Esse label depende de o `k8sattributes` associar a conexão OTLP ao Pod de origem; se ele estiver ausente, os logs continuam consultáveis por `{service_name="<serviço>"}`.
+
+Saídas que não passam pelo logging da aplicação, como o access log do Gunicorn e mensagens de erro emitidas antes da inicialização da telemetria, ficam disponíveis apenas por `kubectl logs`.

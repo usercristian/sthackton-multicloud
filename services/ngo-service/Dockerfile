@@ -26,4 +26,4 @@ USER appuser
 EXPOSE 8081
 
 # Executa via Gunicorn (2 workers leves adequados ao rightsizing FinOps)
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT} --workers 2 --threads 2 --access-logfile - app:app"]
+CMD ["sh", "-c", "gunicorn -c gunicorn.conf.py --bind 0.0.0.0:${PORT} --workers 2 --threads 2 --access-logfile - app:app"]
