@@ -14,6 +14,7 @@ OCIR_SECRET_NAME="solidarytech-ocir-token"
 DB_SECRET_NAME="solidarytech-postgres-password"
 ARGOCD_ADMIN_PASSWORD_SECRET_NAME="solidarytech-argocd-admin-password"
 GRAFANA_ADMIN_PASSWORD_SECRET_NAME="solidarytech-grafana-admin-password"
+GITHUB_SELF_HEALING_TOKEN_SECRET_NAME="solidarytech-github-self-healing-token"
 POSTGRES_USER="${POSTGRES_ADMIN_USERNAME}"
 POSTGRES_PORT="5432"
 
@@ -21,6 +22,7 @@ cleanup() {
   unset OCIR_TOKEN DB_PASSWORD
   unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
   unset ARGOCD_ADMIN_PASSWORD ARGOCD_ADMIN_PASSWORD_HASH GRAFANA_ADMIN_PASSWORD
+  unset GITHUB_SELF_HEALING_TOKEN
   unset EXISTING_ADMIN_PASSWORD_HASH EXISTING_ADMIN_PASSWORD_HASH_BASE64
   unset ARGOCD_SECRET_JSON
   if [[ -n "${ARGOCD_SECRET_PATCH_FILE:-}" ]]; then
@@ -352,6 +354,68 @@ print(json.dumps({
 }))
 PY
 unset GRAFANA_ADMIN_PASSWORD
+
+GITHUB_SELF_HEALING_SECRETS=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret list \
+  --compartment-id "${OCI_CLI_COMPARTMENT}" \
+  --vault-id "${VAULT_ID}" \
+  --name "${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}" \
+  --all \
+  --query 'data')
+MATCHING_GITHUB_SELF_HEALING_SECRETS=$(jq -c --arg name "${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}" \
+  '[.[] | select(."secret-name" == $name)]' <<<"${GITHUB_SELF_HEALING_SECRETS}")
+GITHUB_SELF_HEALING_SECRET_COUNT=$(jq 'length' <<<"${MATCHING_GITHUB_SELF_HEALING_SECRETS}")
+GITHUB_SELF_HEALING_TOKEN=""
+
+if [[ "${GITHUB_SELF_HEALING_SECRET_COUNT}" -gt 1 ]]; then
+  echo "ERRO: Mais de um secret '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' foi encontrado no Vault." >&2
+  exit 1
+elif [[ "${GITHUB_SELF_HEALING_SECRET_COUNT}" -eq 1 ]]; then
+  GITHUB_SELF_HEALING_SECRET_ID=$(jq -r '.[0].id' <<<"${MATCHING_GITHUB_SELF_HEALING_SECRETS}")
+  GITHUB_SELF_HEALING_SECRET_JSON=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret get \
+    --secret-id "${GITHUB_SELF_HEALING_SECRET_ID}" \
+    --query 'data')
+  GITHUB_SELF_HEALING_SECRET_STATE=$(jq -r '."lifecycle-state"' <<<"${GITHUB_SELF_HEALING_SECRET_JSON}")
+  if [[ "${GITHUB_SELF_HEALING_SECRET_STATE}" != "ACTIVE" ]]; then
+    echo "ERRO: Secret '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' não está ACTIVE (estado: ${GITHUB_SELF_HEALING_SECRET_STATE})." >&2
+    exit 1
+  fi
+  GITHUB_SELF_HEALING_TOKEN=$(get_secret_value "${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}")
+  if [[ -z "${GITHUB_SELF_HEALING_TOKEN}" ]]; then
+    echo "ERRO: O secret '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' está vazio." >&2
+    exit 1
+  fi
+else
+  echo "Secret opcional '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' ausente; nenhum token será enviado ao Kubernetes."
+fi
+
+EXISTING_GITHUB_SELF_HEALING_SECRET=$(kubectl -n observability get secret alertmanager-github-secret \
+  --ignore-not-found \
+  -o json)
+if [[ -n "${GITHUB_SELF_HEALING_TOKEN}" || -z "${EXISTING_GITHUB_SELF_HEALING_SECRET}" ]]; then
+  if [[ -z "${GITHUB_SELF_HEALING_TOKEN}" ]]; then
+    echo "Criando Secret placeholder sem token; GitHub dispatch ficará indisponível até cadastrar o PAT e repetir o bootstrap."
+  fi
+  GITHUB_SELF_HEALING_TOKEN="${GITHUB_SELF_HEALING_TOKEN}" python3 - <<'PY' | kubectl apply -f - >/dev/null
+import json
+import os
+
+print(json.dumps({
+    "apiVersion": "v1",
+    "kind": "Secret",
+    "metadata": {
+        "name": "alertmanager-github-secret",
+        "namespace": "observability",
+    },
+    "type": "Opaque",
+    "stringData": {
+        "github-token": os.environ["GITHUB_SELF_HEALING_TOKEN"],
+    },
+}))
+PY
+elif [[ -z "${GITHUB_SELF_HEALING_TOKEN}" ]]; then
+  echo "Secret Kubernetes existente preservado; o segredo opcional não está no OCI Vault."
+fi
+unset GITHUB_SELF_HEALING_TOKEN
 
 echo "Instalando ou atualizando os CRDs do Prometheus Operator..."
 PROMETHEUS_OPERATOR_CRDS=(

@@ -328,6 +328,243 @@ data:
           ],
           "title": "Logs em tempo real",
           "type": "logs"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 29
+          },
+          "id": 12,
+          "title": "Métricas RED por Microsserviço (OpenTelemetry)",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 0,
+            "y": 30
+          },
+          "id": 13,
+          "targets": [
+            {
+              "expr": "solidarytech:http_requests:rate5m",
+              "legendFormat": "{{service_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Taxa de requisições HTTP",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 8,
+            "y": 30
+          },
+          "id": 14,
+          "targets": [
+            {
+              "expr": "solidarytech:http_5xx_requests:rate5m",
+              "legendFormat": "{{service_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Taxa de erros HTTP 5xx",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 16,
+            "y": 30
+          },
+          "id": 15,
+          "targets": [
+            {
+              "expr": "solidarytech:http_request_duration_ms:p95_5m",
+              "legendFormat": "{{service_name}}",
+              "refId": "A"
+            }
+          ],
+          "title": "Latência HTTP p95",
+          "type": "timeseries"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 37
+          },
+          "id": 16,
+          "title": "SRE - SLIs, SLOs e Error Budget (donation-service)",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 38
+          },
+          "id": 17,
+          "targets": [
+            {
+              "expr": "100 * solidarytech:donation_availability:ratio24h",
+              "legendFormat": "Disponibilidade SLI (24h)",
+              "refId": "A"
+            },
+            {
+              "expr": "vector(99.9)",
+              "legendFormat": "SLO 99.9%",
+              "refId": "B"
+            }
+          ],
+          "title": "SLI de disponibilidade vs SLO",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ms"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 38
+          },
+          "id": 18,
+          "targets": [
+            {
+              "expr": "solidarytech:donation_http_request_duration_ms:p95_24h",
+              "legendFormat": "Latência p95 SLI (24h)",
+              "refId": "A"
+            },
+            {
+              "expr": "vector(500)",
+              "legendFormat": "SLO 500 ms",
+              "refId": "B"
+            }
+          ],
+          "title": "SLI de latência p95 vs SLO",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 44
+          },
+          "id": 19,
+          "targets": [
+            {
+              "expr": "solidarytech:donation_availability_error_budget_consumed:percent24h",
+              "legendFormat": "Orçamento de disponibilidade consumido",
+              "refId": "A"
+            },
+            {
+              "expr": "solidarytech:donation_latency_error_budget_consumed:percent24h",
+              "legendFormat": "Orçamento de latência consumido",
+              "refId": "B"
+            }
+          ],
+          "title": "Consumo do Error Budget (24h)",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 44
+          },
+          "id": 20,
+          "options": {
+            "showHeader": true
+          },
+          "targets": [
+            {
+              "expr": "ALERTS{namespace=\"solidarytech\"}",
+              "format": "table",
+              "instant": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Estados dos alertas de solidarytech",
+          "type": "table"
         }
       ],
       "refresh": "30s",

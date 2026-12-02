@@ -5,7 +5,73 @@ defaultRules:
   create: false
 
 alertmanager:
-  enabled: false
+  enabled: true
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: "null"
+      group_by:
+        - namespace
+        - alertname
+        - service
+        - deployment
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 4h
+      routes:
+        - receiver: "null"
+          matchers:
+            - alertname = "Watchdog"
+        - receiver: github-self-healing
+          matchers:
+            - namespace = "solidarytech"
+            - severity = "critical"
+        - receiver: github-self-healing
+          matchers:
+            - namespace = "solidarytech"
+            - self_healing = "true"
+    receivers:
+      - name: "null"
+      - name: github-self-healing
+        webhook_configs:
+          - url: https://api.github.com/repos/usercristian/sthackton-multicloud/dispatches
+            send_resolved: false
+            max_alerts: 1
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/alertmanager-github-secret/github-token
+              http_headers:
+                Accept:
+                  values:
+                    - application/vnd.github+json
+                X-GitHub-Api-Version:
+                  values:
+                    - "2022-11-28"
+            payload:
+              event_type: solidarytech-self-healing
+              client_payload:
+                service: "{{ .CommonLabels.service }}"
+                deployment: "{{ .CommonLabels.deployment }}"
+                alert_name: "{{ .CommonLabels.alertname }}"
+                severity: "{{ .CommonLabels.severity }}"
+                summary: "{{ .CommonAnnotations.summary }}"
+  alertmanagerSpec:
+    image:
+      tag: v0.35.1
+    nodeSelector:
+      kubernetes.io/arch: arm64
+      kubernetes.io/os: linux
+    resources:
+      requests:
+        cpu: 30m
+        memory: 64Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+    secrets:
+      - alertmanager-github-secret
 
 kubeEtcd:
   enabled: false
@@ -39,6 +105,8 @@ prometheus:
   enabled: true
   prometheusSpec:
     retention: 2d
+    ruleSelectorNilUsesHelmValues: true
+    ruleNamespaceSelector: {}
     serviceMonitorSelectorNilUsesHelmValues: false
     serviceMonitorSelector: {}
     serviceMonitorNamespaceSelector: {}

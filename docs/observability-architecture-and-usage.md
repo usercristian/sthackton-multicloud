@@ -2,7 +2,7 @@
 
 ## 1. Escopo e estado da validação
 
-Este guia descreve a configuração dos Passos 1 e 2 do ACP-002 presente no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik no namespace `observability` (Passo 1), e o OpenTelemetry Collector com a instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9).
+Este guia descreve os Passos 1 e 2 e a Etapa 3A do ACP-002 presentes no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik (Passo 1); OpenTelemetry Collector e instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9); e regras SRE, SLOs e roteamento do Alertmanager para GitHub `repository_dispatch` (Etapa 3A, seção 10).
 
 Os manifests e charts foram renderizados localmente. A implantação, os pods, os targets e a saúde dos recursos no OKE não foram verificados nesta atualização; não se deve interpretar a configuração versionada como confirmação de que o cluster está operacional.
 
@@ -113,11 +113,13 @@ Quando o Load Balancer estiver disponível, acesse `http://<IP_TRAEFIK>/grafana`
 
 ## 5. Dashboard e consultas
 
-O dashboard provisionado como `SolidaryTech - Observability Overview` tem três seções:
+O dashboard provisionado como `SolidaryTech - Observability Overview` tem cinco seções:
 
 1. **Saúde e consumo do cluster ARM64:** estado Ready do nó, CPU/memória do nó e uso de CPU/memória dos Pods no namespace `solidarytech`.
 2. **Tráfego e erros observados pelo Traefik:** taxa de requests e taxa de respostas HTTP 5xx, agrupadas por entrypoint.
 3. **Logs recentes de `solidarytech`:** fluxo de logs do Loki filtrado por `k8s_namespace_name="solidarytech"`, label criado na ingestão OTLP a partir do atributo `k8s.namespace.name` adicionado pelo processor `k8sattributes`.
+4. **Métricas RED por microsserviço:** taxa de requests, taxa de 5xx e latência p95 em milissegundos, com séries agregadas por `service_name`.
+5. **SRE de `donation-service`:** disponibilidade e latência p95 de 24 horas comparadas aos SLOs, consumo dos error budgets e estado das séries `ALERTS` do namespace `solidarytech`.
 
 No Grafana, abra **Explore**, selecione Prometheus ou Loki e execute as consultas abaixo. As métricas só retornarão séries quando os respectivos targets estiverem ativos.
 
@@ -254,9 +256,10 @@ As consultas a seguir são exemplos de operação para um ambiente autorizado; n
 flowchart LR
     BASE["Passo 1: Prometheus, Grafana, Loki e Alloy"]
     OTEL["Passo 2: OTel Collector e instrumentação"]
-    ALERT["Passo 3: Alertas, Slack e Self-Healing"]
-    DD["Passo 4: Datadog APM e Jira Service Management"]
-    BASE --> OTEL --> ALERT --> DD
+    ALERT3A["Passo 3A: SLOs, PrometheusRule e Alertmanager"]
+    ALERT3B["Passo 3B: workflow GitHub e Self-Healing"]
+    DD["Passo 4: Datadog Watchdog, Jira Service Management e Slack"]
+    BASE --> OTEL --> ALERT3A --> ALERT3B --> DD
     OTEL -->|métricas| BASE
     OTEL -->|logs| BASE
 ```
@@ -264,8 +267,9 @@ flowchart LR
 | Passo | Incremento planejado | Integração com a base |
 |---|---|---|
 | 2 | OTel Collector recebe OTLP gRPC `4317` e HTTP `4318`; instrumentação dos serviços Python e Go | Métricas seguem para Prometheus e logs para Loki; melhora a observabilidade por aplicação sem substituir a coleta de infraestrutura. |
-| 3 | Alertas para HTTP 5xx, notificações Slack e Self-Healing por GitHub Actions | Regras customizadas consomem métricas da base; ações no cluster devem usar autorização temporária e revogável para TCP/6443. |
-| 4 | Datadog APM/Distributed Tracing e Jira Service Management | Exporter Datadog só será ativado nesta etapa; `DD_API_KEY` e outros tokens devem permanecer no OCI Vault. |
+| 3A | SLOs, regras de alerta e Alertmanager enviando `repository_dispatch` ao GitHub | Usa as métricas OTel e de Kubernetes; nenhum workflow consumidor ou acesso ao cluster é configurado nesta etapa. |
+| 3B | Workflow GitHub para self-healing, incluindo `kubectl rollout restart` | O workflow deverá liberar TCP/6443 temporariamente na Security List da OCI e revogar a regra ao final. O arquivo do workflow ainda não faz parte desta etapa. |
+| 4 | Datadog APM/Distributed Tracing/Watchdog, Jira Service Management e integração Slack | O exporter Datadog só será ativado nesta etapa; `DD_API_KEY` e outros tokens devem permanecer no OCI Vault. |
 
 ## 8. Passo 2, Etapa A: OpenTelemetry Collector
 
@@ -354,3 +358,40 @@ Cada worker Gunicorn e cada processo Go exporta métricas cumulativas próprias.
 Os logs de aplicação de `solidarytech` passaram a ter uma única origem: OTLP -> Collector -> Loki (`/otlp`). O Alloy não coleta mais esse namespace. O painel `Logs em tempo real` consulta `{k8s_namespace_name="solidarytech"}`. Esse label depende de o `k8sattributes` associar a conexão OTLP ao Pod de origem; se ele estiver ausente, os logs continuam consultáveis por `{service_name="<serviço>"}`.
 
 Saídas que não passam pelo logging da aplicação, como o access log do Gunicorn e mensagens de erro emitidas antes da inicialização da telemetria, ficam disponíveis apenas por `kubectl logs`.
+
+## 10. Passo 3A: SRE, SLOs e roteamento de alertas
+
+### 10.1 SLIs, SLOs e error budgets do `donation-service`
+
+Os SLOs desta etapa usam uma janela móvel de 24 horas. A retenção atual do Prometheus é de 2 dias; portanto, esta janela cabe na retenção sem ampliar armazenamento efêmero. A disponibilidade considera as requisições HTTP instrumentadas, excluindo `/health`:
+
+| SLI | Definição | SLO | Error budget na janela de 24h |
+|---|---|---|---|
+| Disponibilidade | `1 - (requests HTTP 5xx / total de requests)` | `>= 99.9%` | Até `0.1%` das requests pode retornar 5xx. O painel mostra a fração desse orçamento já consumida. |
+| Latência | Percentil 95 da duração das requests HTTP | `<= 500 ms` | Para expressar o objetivo p95 como orçamento, considera-se que pelo menos `95%` das requests devem terminar em até 500 ms; até `5%` acima do limite compõem o orçamento de latência. |
+
+As métricas HTTP do `donation-service` usam a convenção Go `solidarytech_otel_http_server_request_duration_seconds_*`; a latência é convertida de segundos para milissegundos nos painéis. Um período sem tráfego não é contado como 100% de disponibilidade: as consultas retornam sem amostras e o SLI fica sem valor.
+
+As regras `SolidaryTechDonationSloAvailabilityBurn` e `SolidaryTechDonationSloLatencyBurn` alertam quando o burn rate de uma hora excede `14.4x` o orçamento correspondente por cinco minutos. Para disponibilidade, o orçamento-base é `0.1%`; para latência, é `5%` de requests acima de 500 ms. Esses limiares de burn rápido complementam, mas não substituem, os SLOs de 24 horas.
+
+O dashboard compara disponibilidade e p95 atuais de 24 horas aos alvos de `99.9%` e `500 ms`, respectivamente, e mostra o percentual de consumo de cada orçamento. Um consumo acima de `100%` indica orçamento excedido. O painel de alertas consulta `ALERTS{namespace="solidarytech"}`.
+
+### 10.2 PrometheusRule e Alertmanager
+
+A `PrometheusRule` `solidarytech-sre`, no namespace `observability`, tem o label `release: kube-prometheus-stack`, correspondente ao nome do release Helm que o Prometheus Operator usa no seletor padrão de regras. Ela cria métricas de recording para RED e SLO, além dos alertas:
+
+- `SolidaryTechHighHttp5xxRate`: mais de 5% de respostas 5xx por serviço na janela de 5 minutos, por pelo menos um minuto. A expressão considera tanto a convenção de métricas Python quanto a Go.
+- `SolidaryTechDeploymentUnavailable`: zero réplicas disponíveis em um dos três Deployments, por pelo menos um minuto.
+- `SolidaryTechDonationSloAvailabilityBurn` e `SolidaryTechDonationSloLatencyBurn`: burn acelerado dos orçamentos do `donation-service`.
+
+Os alertas críticos de 5xx e indisponibilidade têm labels `namespace`, `service`, `deployment` e `self_healing="true"`. O Alertmanager roteia alertas do namespace `solidarytech` com severidade crítica ou `self_healing="true"` ao receiver `github-self-healing`; os demais e o watchdog usam o receiver `null`.
+
+O Alertmanager `v0.35.1` usa o `webhook_configs.payload` para enviar diretamente ao endpoint `repository_dispatch` do repositório. O payload contém `event_type: solidarytech-self-healing` e os campos de `client_payload` `service`, `deployment`, `alert_name`, `severity` e `summary`. A autenticação Bearer lê o PAT do arquivo montado em `/etc/alertmanager/secrets/alertmanager-github-secret/github-token`; os cabeçalhos `Accept` e `X-GitHub-Api-Version` seguem o contrato da API GitHub.
+
+Esta etapa apenas despacha o evento. O workflow consumidor, que validará o payload, liberará TCP/6443 temporariamente e executará o rollout restart, pertence à Etapa 3B e não está incluído. Até esse workflow existir, o `repository_dispatch` não realiza self-healing. A integração Slack e o fluxo ITSM/Jira ficam reservados para o Passo 4; esta Etapa 3A não configura nenhum dos dois.
+
+### 10.3 PAT do GitHub no OCI Vault
+
+Crie manualmente no Vault `solidarytech-vault-prod` um secret chamado `solidarytech-github-self-healing-token`, criptografado com a chave existente `solidarytech-master-key`, e publique o PAT no estágio `CURRENT`. Prefira um fine-grained PAT restrito ao repositório `usercristian/sthackton-multicloud`, com a permissão mínima `Contents: read and write` necessária para `repository_dispatch`. Não registre o valor do token em arquivos, histórico de shell, logs ou sumários.
+
+O preflight não gera nem exige esse secret. O bootstrap lê o token somente quando o secret está ativo e sincroniza o valor para o Secret Kubernetes `alertmanager-github-secret`, chave `github-token`. Se o Vault ainda não tiver o PAT, o bootstrap não falha: cria um Secret placeholder vazio somente se o Secret Kubernetes ainda não existir, ou preserva o Secret existente. Nesse estado, a autenticação dos dispatches não funcionará. Depois de cadastrar ou rotacionar o PAT no Vault, execute o bootstrap GitOps novamente para atualizar o Secret Kubernetes; não há sincronização contínua nesta etapa.

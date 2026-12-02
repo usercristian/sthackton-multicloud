@@ -1,0 +1,227 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: solidarytech-sre
+  namespace: observability
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: solidarytech.sli-recording
+      interval: 30s
+      rules:
+        - record: solidarytech:http_requests:rate5m
+          expr: |
+            sum by (service_name) (
+              rate(solidarytech_otel_http_server_duration_milliseconds_count[5m])
+            )
+            or
+            sum by (service_name) (
+              rate(solidarytech_otel_http_server_request_duration_seconds_count[5m])
+            )
+        - record: solidarytech:http_5xx_requests:rate5m
+          expr: |
+            sum by (service_name) (
+              rate(solidarytech_otel_http_server_duration_milliseconds_count{
+                http_status_code=~"5.."
+              }[5m])
+            )
+            or
+            sum by (service_name) (
+              rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                http_response_status_code=~"5.."
+              }[5m])
+            )
+        - record: solidarytech:http_request_duration_ms:p95_5m
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum by (service_name, le) (
+                rate(solidarytech_otel_http_server_duration_milliseconds_bucket[5m])
+              )
+            )
+            or
+            1000 * histogram_quantile(
+              0.95,
+              sum by (service_name, le) (
+                rate(solidarytech_otel_http_server_request_duration_seconds_bucket[5m])
+              )
+            )
+        - record: solidarytech:donation_availability:ratio24h
+          expr: |
+            1 -
+            (
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service",
+                http_response_status_code=~"5.."
+              }[24h]))
+              /
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service"
+              }[24h]))
+            )
+        - record: solidarytech:donation_http_request_duration_ms:p95_24h
+          expr: |
+            1000 * histogram_quantile(
+              0.95,
+              sum by (le) (
+                rate(solidarytech_otel_http_server_request_duration_seconds_bucket{
+                  service_name="donation-service"
+                }[24h])
+              )
+            )
+        - record: solidarytech:donation_availability_error_budget_consumed:percent24h
+          expr: |
+            100 *
+            (
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service",
+                http_response_status_code=~"5.."
+              }[24h]))
+              /
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service"
+              }[24h]))
+            )
+            / 0.001
+        - record: solidarytech:donation_latency_error_budget_consumed:percent24h
+          expr: |
+            100 *
+            (
+              (
+                sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                  service_name="donation-service"
+                }[24h]))
+                -
+                sum(rate(solidarytech_otel_http_server_request_duration_seconds_bucket{
+                  service_name="donation-service",
+                  le="0.5"
+                }[24h]))
+              )
+              /
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service"
+              }[24h]))
+            )
+            / 0.05
+
+    - name: solidarytech.sre-alerts
+      interval: 30s
+      rules:
+        - alert: SolidaryTechHighHttp5xxRate
+          expr: |
+            (
+              (
+                sum by (service_name) (
+                  rate(solidarytech_otel_http_server_duration_milliseconds_count{
+                    http_status_code=~"5.."
+                  }[5m])
+                )
+                or
+                sum by (service_name) (
+                  rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                    http_response_status_code=~"5.."
+                  }[5m])
+                )
+              )
+              /
+              on (service_name)
+              (
+                sum by (service_name) (
+                  rate(solidarytech_otel_http_server_duration_milliseconds_count[5m])
+                )
+                or
+                sum by (service_name) (
+                  rate(solidarytech_otel_http_server_request_duration_seconds_count[5m])
+                )
+              )
+            ) > 0.05
+            and on (service_name)
+            (
+              sum by (service_name) (
+                rate(solidarytech_otel_http_server_duration_milliseconds_count[5m])
+              )
+              or
+              sum by (service_name) (
+                rate(solidarytech_otel_http_server_request_duration_seconds_count[5m])
+              )
+            ) > 0
+          for: 1m
+          labels:
+            severity: critical
+            namespace: solidarytech
+            service: "{{ $labels.service_name }}"
+            deployment: "{{ $labels.service_name }}"
+            self_healing: "true"
+          annotations:
+            summary: "Taxa HTTP 5xx acima de 5% em {{ $labels.service_name }}"
+            description: "Mais de 5% das requisições HTTP de {{ $labels.service_name }} falharam na janela de 5 minutos."
+
+        - alert: SolidaryTechDeploymentUnavailable
+          expr: |
+            kube_deployment_status_replicas_available{
+              namespace="solidarytech",
+              deployment=~"ngo-service|volunteer-service|donation-service"
+            } == 0
+          for: 1m
+          labels:
+            severity: critical
+            namespace: solidarytech
+            service: "{{ $labels.deployment }}"
+            deployment: "{{ $labels.deployment }}"
+            self_healing: "true"
+          annotations:
+            summary: "Deployment {{ $labels.deployment }} sem réplicas disponíveis"
+            description: "O Deployment {{ $labels.deployment }} no namespace solidarytech está sem réplicas disponíveis."
+
+        - alert: SolidaryTechDonationSloAvailabilityBurn
+          expr: |
+            (
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service",
+                http_response_status_code=~"5.."
+              }[1h]))
+              /
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service"
+              }[1h]))
+            )
+            / 0.001 > 14.4
+          for: 5m
+          labels:
+            severity: warning
+            namespace: solidarytech
+            service: donation-service
+            deployment: donation-service
+          annotations:
+            summary: "Burn acelerado do error budget de disponibilidade do donation-service"
+            description: "A taxa de erros HTTP 5xx de 1 hora excede 14.4 vezes o orçamento de 0.1% do SLO de disponibilidade."
+
+        - alert: SolidaryTechDonationSloLatencyBurn
+          expr: |
+            (
+              (
+                sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                  service_name="donation-service"
+                }[1h]))
+                -
+                sum(rate(solidarytech_otel_http_server_request_duration_seconds_bucket{
+                  service_name="donation-service",
+                  le="0.5"
+                }[1h]))
+              )
+              /
+              sum(rate(solidarytech_otel_http_server_request_duration_seconds_count{
+                service_name="donation-service"
+              }[1h]))
+            )
+            / 0.05 > 14.4
+          for: 5m
+          labels:
+            severity: warning
+            namespace: solidarytech
+            service: donation-service
+            deployment: donation-service
+          annotations:
+            summary: "Burn acelerado do error budget de latência do donation-service"
+            description: "Mais de 72% das requisições excedem 500 ms na janela de 1 hora, acima de 14.4 vezes o orçamento de latência."

@@ -12,6 +12,7 @@ SECRET_NAME="solidarytech-postgres-password"
 OCIR_SECRET_NAME="solidarytech-ocir-token"
 ARGOCD_ADMIN_SECRET_NAME="solidarytech-argocd-admin-password"
 GRAFANA_ADMIN_SECRET_NAME="solidarytech-grafana-admin-password"
+GITHUB_SELF_HEALING_SECRET_NAME="solidarytech-github-self-healing-token"
 FINOPS_TAGS='{"Project":"Solidary Tech","Environment":"Production","CostCenter":"NGO-Core","ManagedBy":"CI-Preflight"}'
 trap 'unset GENERATED_PASSWORD SECRET_CONTENT_BASE64 GENERATED_OCIR_TOKEN OCIR_SECRET_CONTENT_BASE64 GENERATED_ARGOCD_ADMIN_PASSWORD ARGOCD_ADMIN_SECRET_CONTENT_BASE64 GENERATED_GRAFANA_ADMIN_PASSWORD GRAFANA_ADMIN_SECRET_CONTENT_BASE64' EXIT
 
@@ -372,11 +373,40 @@ done
 
 echo "Secret '${GRAFANA_ADMIN_SECRET_NAME}' ativo; valor preservado."
 
+GITHUB_SELF_HEALING_SECRETS=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret list \
+  --compartment-id "${OCI_CLI_COMPARTMENT}" \
+  --vault-id "${VAULT_ID}" \
+  --name "${GITHUB_SELF_HEALING_SECRET_NAME}" \
+  --all \
+  --query 'data')
+MATCHING_GITHUB_SELF_HEALING_SECRETS=$(jq -c --arg name "${GITHUB_SELF_HEALING_SECRET_NAME}" \
+  '[.[] | select(."secret-name" == $name)]' <<<"${GITHUB_SELF_HEALING_SECRETS}")
+GITHUB_SELF_HEALING_SECRET_COUNT=$(jq 'length' <<<"${MATCHING_GITHUB_SELF_HEALING_SECRETS}")
+
+if [[ "${GITHUB_SELF_HEALING_SECRET_COUNT}" -gt 1 ]]; then
+  echo "ERRO: Mais de um secret '${GITHUB_SELF_HEALING_SECRET_NAME}' foi encontrado no Vault." >&2
+  exit 1
+elif [[ "${GITHUB_SELF_HEALING_SECRET_COUNT}" -eq 1 ]]; then
+  GITHUB_SELF_HEALING_SECRET_ID=$(jq -r '.[0].id' <<<"${MATCHING_GITHUB_SELF_HEALING_SECRETS}")
+  GITHUB_SELF_HEALING_SECRET_JSON=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret get \
+    --secret-id "${GITHUB_SELF_HEALING_SECRET_ID}" \
+    --query 'data')
+  GITHUB_SELF_HEALING_SECRET_STATE=$(jq -r '."lifecycle-state"' <<<"${GITHUB_SELF_HEALING_SECRET_JSON}")
+  if [[ "${GITHUB_SELF_HEALING_SECRET_STATE}" != "ACTIVE" ]]; then
+    echo "ERRO: Secret opcional '${GITHUB_SELF_HEALING_SECRET_NAME}' não está ACTIVE (estado: ${GITHUB_SELF_HEALING_SECRET_STATE})." >&2
+    exit 1
+  fi
+  echo "Secret opcional '${GITHUB_SELF_HEALING_SECRET_NAME}' encontrado e ativo."
+else
+  echo "Secret opcional '${GITHUB_SELF_HEALING_SECRET_NAME}' ausente; o bootstrap continuará sem token GitHub."
+fi
+
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "vault_id=${VAULT_ID}"
     echo "secret_id=${SECRET_ID}"
     echo "ocir_secret_id=${OCIR_SECRET_ID}"
     echo "grafana_admin_secret_id=${GRAFANA_ADMIN_SECRET_ID}"
+    echo "github_self_healing_secret_id=${GITHUB_SELF_HEALING_SECRET_ID:-}"
   } >>"${GITHUB_OUTPUT}"
 fi
