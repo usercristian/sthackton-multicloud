@@ -2,7 +2,7 @@
 
 ## 1. Escopo e estado da validação
 
-Este guia descreve os Passos 1 e 2 e a Etapa 3A do ACP-002 presentes no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik (Passo 1); OpenTelemetry Collector e instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9); e regras SRE, SLOs e roteamento do Alertmanager para GitHub `repository_dispatch` (Etapa 3A, seção 10).
+Este guia descreve os Passos 1, 2 e 3 do ACP-002 presentes no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik (Passo 1); OpenTelemetry Collector e instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9); e regras SRE, SLOs, roteamento do Alertmanager para GitHub `repository_dispatch` e workflow consumidor de self-healing (Passo 3, seção 10). O Passo 3 foi validado localmente; sua execução live no OKE não foi realizada.
 
 Os manifests e charts foram renderizados localmente. A implantação, os pods, os targets e a saúde dos recursos no OKE não foram verificados nesta atualização; não se deve interpretar a configuração versionada como confirmação de que o cluster está operacional.
 
@@ -250,7 +250,9 @@ As consultas a seguir são exemplos de operação para um ambiente autorizado; n
    Abra `http://localhost:9090/targets`; não exponha o serviço Prometheus publicamente.
 6. Confirme que o DaemonSet Alloy tem um Pod Ready por nó, que o Pod Loki está Ready, que `{namespace="traefik"}` retorna logs recentes coletados pelo Alloy e que `{k8s_namespace_name="solidarytech"}` retorna logs recentes recebidos via OTLP.
 
-## 7. Evolução planejada
+## 7. Trilha de observabilidade e próximo incremento
+
+Os Passos 1, 2 e 3 estão implementados no repositório; os Passos 1 e 2 têm validações locais descritas neste guia e o Passo 3 foi validado estaticamente/localmente, sem execução no OKE. O Passo 4 continua planejado.
 
 ```mermaid
 flowchart LR
@@ -264,12 +266,12 @@ flowchart LR
     OTEL -->|logs| BASE
 ```
 
-| Passo | Incremento planejado | Integração com a base |
+| Passo | Estado e incremento | Integração com a base |
 |---|---|---|
-| 2 | OTel Collector recebe OTLP gRPC `4317` e HTTP `4318`; instrumentação dos serviços Python e Go | Métricas seguem para Prometheus e logs para Loki; melhora a observabilidade por aplicação sem substituir a coleta de infraestrutura. |
-| 3A | SLOs, regras de alerta e Alertmanager enviando `repository_dispatch` ao GitHub | Usa as métricas OTel e de Kubernetes; nenhum workflow consumidor ou acesso ao cluster é configurado nesta etapa. |
-| 3B | Workflow GitHub para self-healing, incluindo `kubectl rollout restart` | O workflow deverá liberar TCP/6443 temporariamente na Security List da OCI e revogar a regra ao final. O arquivo do workflow ainda não faz parte desta etapa. |
-| 4 | Datadog APM/Distributed Tracing/Watchdog, Jira Service Management e integração Slack | O exporter Datadog só será ativado nesta etapa; `DD_API_KEY` e outros tokens devem permanecer no OCI Vault. |
+| 2 | Implementado: Collector OTLP gRPC `4317` e HTTP `4318`; instrumentação dos serviços Python e Go | Métricas seguem para Prometheus e logs para Loki; melhora a observabilidade por aplicação sem substituir a coleta de infraestrutura. |
+| 3A | Implementado: SLOs, regras de alerta e Alertmanager enviando `repository_dispatch` ao GitHub | Usa métricas OTel e de Kubernetes; o token é lido do OCI Vault pelo Secret Kubernetes dedicado. |
+| 3B | Implementado: workflow consumidor, `kubectl rollout restart`, validação de saúde e sumário auditável | Libera TCP/6443 temporariamente para o IP `/32` do runner e revoga/verifica a regra em cleanup; a execução live no OKE não foi realizada. |
+| 4 | Planejado: Datadog APM/Distributed Tracing/Watchdog, Jira Service Management e integração Slack | O exporter Datadog só será ativado nesta etapa; `DD_API_KEY` e outros tokens devem permanecer no OCI Vault. |
 
 ## 8. Passo 2, Etapa A: OpenTelemetry Collector
 
@@ -359,7 +361,7 @@ Os logs de aplicação de `solidarytech` passaram a ter uma única origem: OTLP 
 
 Saídas que não passam pelo logging da aplicação, como o access log do Gunicorn e mensagens de erro emitidas antes da inicialização da telemetria, ficam disponíveis apenas por `kubectl logs`.
 
-## 10. Passo 3A: SRE, SLOs e roteamento de alertas
+## 10. Passo 3: SRE, alertas e autorrecuperação
 
 ### 10.1 SLIs, SLOs e error budgets do `donation-service`
 
@@ -388,10 +390,28 @@ Os alertas críticos de 5xx e indisponibilidade têm labels `namespace`, `servic
 
 O Alertmanager `v0.35.1` usa o `webhook_configs.payload` para enviar diretamente ao endpoint `repository_dispatch` do repositório. O payload contém `event_type: solidarytech-self-healing` e os campos de `client_payload` `service`, `deployment`, `alert_name`, `severity` e `summary`. A autenticação Bearer lê o PAT do arquivo montado em `/etc/alertmanager/secrets/alertmanager-github-secret/github-token`; os cabeçalhos `Accept` e `X-GitHub-Api-Version` seguem o contrato da API GitHub.
 
-Esta etapa apenas despacha o evento. O workflow consumidor, que validará o payload, liberará TCP/6443 temporariamente e executará o rollout restart, pertence à Etapa 3B e não está incluído. Até esse workflow existir, o `repository_dispatch` não realiza self-healing. A integração Slack e o fluxo ITSM/Jira ficam reservados para o Passo 4; esta Etapa 3A não configura nenhum dos dois.
+O workflow [.github/workflows/self-healing.yml](../.github/workflows/self-healing.yml) consome o evento e também permite execuções manuais auditáveis. A integração Slack e o fluxo ITSM/Jira continuam reservados para o Passo 4; o Passo 3 não configura nenhum dos dois.
 
 ### 10.3 PAT do GitHub no OCI Vault
 
 Crie manualmente no Vault `solidarytech-vault-prod` um secret chamado `solidarytech-github-self-healing-token`, criptografado com a chave existente `solidarytech-master-key`, e publique o PAT no estágio `CURRENT`. Prefira um fine-grained PAT restrito ao repositório `usercristian/sthackton-multicloud`, com a permissão mínima `Contents: read and write` necessária para `repository_dispatch`. Não registre o valor do token em arquivos, histórico de shell, logs ou sumários.
 
 O preflight não gera nem exige esse secret. O bootstrap lê o token somente quando o secret está ativo e sincroniza o valor para o Secret Kubernetes `alertmanager-github-secret`, chave `github-token`. Se o Vault ainda não tiver o PAT, o bootstrap não falha: cria um Secret placeholder vazio somente se o Secret Kubernetes ainda não existir, ou preserva o Secret existente. Nesse estado, a autenticação dos dispatches não funcionará. Depois de cadastrar ou rotacionar o PAT no Vault, execute o bootstrap GitOps novamente para atualizar o Secret Kubernetes; não há sincronização contínua nesta etapa.
+
+### 10.4 Etapa 3B: workflow de self-healing
+
+O workflow é acionado pelo `repository_dispatch` `solidarytech-self-healing` ou manualmente por `workflow_dispatch`. O payload esperado do Alertmanager usa `service`, `deployment`, `alert_name`, `severity` e `summary`; o workflow também aceita `alertname` como alias, valida o tipo do evento e restringe serviço e Deployment a `ngo-service`, `volunteer-service` ou `donation-service`. O timestamp registrado é o timestamp UTC recebido no payload quando presente; como o payload atual não envia timestamp, o workflow registra o horário UTC de recebimento da execução.
+
+Para obter acesso ao OKE, o workflow usa os secrets OCI já padronizados (`OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_PRIVATE_KEY` e `OCI_COMPARTMENT_OCID`), lê `oke_cluster_id` do Terraform State e descobre o IP público do runner por `checkip.amazonaws.com`, com fallback para `ifconfig.me/ip`. Ele adiciona à Security List `solidarytech-sl-public-lb` apenas a regra TCP/6443 para o endereço do runner em `/32`, identificada por `gh-actions-self-healing-<run_id>-<run_attempt>`. As transformações da lista de regras são isoladas em [oci-self-healing-security-list.py](../infra/scripts/oci-self-healing-security-list.py). As atualizações usam o ETag da leitura e repetem a operação após conflito para preservar regras criadas por execuções concorrentes de serviços distintos. O workflow usa um trap durante a etapa de abertura e uma etapa `if: always()` para remover somente essa regra, consultar novamente a Security List e falhar se a regra ainda estiver presente. A chave OCI e o kubeconfig ficam em arquivos temporários com permissões restritas e são removidos na limpeza; nenhum valor secreto é gravado no sumário.
+
+Após abrir o acesso, o job gera o kubeconfig, registra os Pods e as réplicas desejadas antes da ação, executa `kubectl rollout restart` apenas no Deployment validado e aguarda o rollout por até 180 segundos. A validação final exige pelo menos uma réplica desejada e todas as réplicas desejadas prontas/disponíveis; em seguida, encaminha temporariamente a porta do Service para o runner e consulta `/health`, exigindo `status=ok`. O sumário registra o estado antes/depois, o resultado da saúde e o tempo decorrido da execução como MTTR. Um Deployment já escalado para zero é recusado: `rollout restart` não aumenta sua quantidade desejada de réplicas.
+
+### 10.5 Demonstração controlada de self-healing
+
+O fluxo ponta a ponta é: falha transitória observável -> `PrometheusRule` -> Alertmanager -> GitHub `repository_dispatch` -> regra TCP/6443 limitada ao IP do runner -> validação do payload e `rollout restart` -> verificação de réplicas e `/health` -> revogação/validação da regra -> comparação antes/depois no dashboard Grafana. A lista de execuções e o Job Summary do workflow fornecem a trilha auditável; no Grafana, consulte os painéis RED, SLO/Error Budget e `ALERTS{namespace="solidarytech"}`.
+
+Para uma demonstração controlada, prefira `workflow_dispatch`: selecione um microsserviço e informe um motivo não sensível. Essa execução não depende de provocar erros HTTP, não altera dados ou configuração permanente, mas reinicia o Deployment selecionado; execute-a somente em janela autorizada, pois pode causar indisponibilidade breve.
+
+Para demonstrar também a regra real e o `repository_dispatch`, use exclusivamente um OKE isolado de teste, com os mesmos nomes de namespace/Deployments e configuração de alertas, sem dados ou credenciais de produção. Introduza uma falha transitória e reversível apenas no workload de teste, mantendo `spec.replicas >= 1`, que deixe todas as réplicas indisponíveis por mais de um minuto e que seja corrigida por reiniciar os Pods. A regra atual só observa os três Deployments nomeados no namespace `solidarytech`; um Pod genérico ou em outro namespace não a aciona. Não escale o Deployment para zero: além de deixar a falha persistente, isso não é corrigido por `rollout restart` e o workflow recusa esse estado. Não provoque falhas no PostgreSQL/SQS/DynamoDB, não modifique configuração GitOps de produção e não use dados reais para a demonstração. Se não houver um ambiente isolado, use somente `workflow_dispatch` e valide o caminho de alerta por inspeção do estado no Grafana.
+
+As alterações do Passo 3 estão implementadas e podem ser validadas localmente no repositório; isso não afirma que o workflow tenha sido executado ou que a recuperação tenha sido validada no OKE.
