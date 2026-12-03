@@ -373,7 +373,7 @@ jobs:
           OKE_CLUSTER_ID: ${{ steps.cluster.outputs.oke_cluster_id }}
         run: |
           set -euo pipefail
-          KUBECONFIG="${RUNNER_TEMP}/solidarytech-self-healing-kubeconfig"
+          export KUBECONFIG="${RUNNER_TEMP}/solidarytech-self-healing-kubeconfig"
           echo "KUBECONFIG=${KUBECONFIG}" >> "${GITHUB_ENV}"
           mkdir -m 700 -p "${HOME}/.kube"
           oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
