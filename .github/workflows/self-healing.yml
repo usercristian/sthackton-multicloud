@@ -38,7 +38,6 @@ jobs:
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
       OCI_CLI_REGION: sa-saopaulo-1
       SUPPRESS_LABEL_WARNING: "True"
-      KUBECONFIG: ${{ runner.temp }}/solidarytech-self-healing-kubeconfig
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -374,6 +373,8 @@ jobs:
           OKE_CLUSTER_ID: ${{ steps.cluster.outputs.oke_cluster_id }}
         run: |
           set -euo pipefail
+          KUBECONFIG="${RUNNER_TEMP}/solidarytech-self-healing-kubeconfig"
+          echo "KUBECONFIG=${KUBECONFIG}" >> "${GITHUB_ENV}"
           mkdir -m 700 -p "${HOME}/.kube"
           oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
             --cluster-id "${OKE_CLUSTER_ID}" \
@@ -515,7 +516,7 @@ jobs:
             rm -f \
               "${HOME}/.oci/config" \
               "${RUNNER_TEMP}/oci_api_key.pem" \
-              "${KUBECONFIG}" \
+              "${RUNNER_TEMP}/solidarytech-self-healing-kubeconfig" \
               "${RUNNER_TEMP}/self-healing-rules-source.json" \
               "${RUNNER_TEMP}/self-healing-rules-current.json" \
               "${RUNNER_TEMP}/self-healing-rules-update.json" \
