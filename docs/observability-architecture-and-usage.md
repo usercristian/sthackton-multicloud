@@ -2,7 +2,7 @@
 
 ## 1. Escopo e estado da validação
 
-Este guia descreve os Passos 1, 2 e 3 do ACP-002 presentes no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik (Passo 1); OpenTelemetry Collector e instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9); e regras SRE, SLOs, roteamento do Alertmanager para GitHub `repository_dispatch` e workflow consumidor de self-healing (Passo 3, seção 10). O Passo 3 foi validado localmente; sua execução live no OKE não foi realizada.
+Este guia descreve os quatro passos do ACP-002 configurados no repositório: Prometheus, Grafana, Loki, Grafana Alloy e métricas do Traefik (Passo 1); OpenTelemetry Collector e instrumentação OTLP dos três microsserviços (Passo 2, seções 8 e 9); regras SRE, SLOs, Alertmanager e workflow consumidor de self-healing (Passo 3, seção 10); e exportação Datadog, APM/Watchdog e o ciclo ITSM/Jira Service Management + Slack (Passo 4, seção 11 e [runbook](./itsm-aiops-postmortem-runbook.md)). Os manifests e scripts foram validados localmente; nenhuma implantação ou integração externa foi executada/validada no OKE ou nas contas Datadog/Jira/Slack.
 
 Os manifests e charts foram renderizados localmente. A implantação, os pods, os targets e a saúde dos recursos no OKE não foram verificados nesta atualização; não se deve interpretar a configuração versionada como confirmação de que o cluster está operacional.
 
@@ -89,6 +89,9 @@ Os limites de `emptyDir` são tetos de armazenamento efêmero, não reservas de 
 2. O bootstrap valida o cluster, cria o namespace `observability`, lê a senha do Vault e cria/atualiza o Secret Kubernetes `grafana-admin-secret`, com as chaves `admin-user` e `admin-password`, sem imprimir o conteúdo.
 3. Antes de aplicar a Application, o bootstrap verifica os dez CRDs. Se um CRD existente declara a versão `0.95.2` e não pertence a outro release Helm ou Application ArgoCD, o script transfere sua propriedade ao release Helm e remove os marcadores de tracking do ArgoCD. Conflitos ou versões diferentes interrompem o bootstrap sem sobrescrever o proprietário. Em seguida, instala ou atualiza `prometheus-community/prometheus-operator-crds` na versão `33.0.2`; essa versão declara `appVersion v0.95.2`, igual à versão do Prometheus Operator usada pelo kube-prometheus-stack `93.11.0`. O Helm espera os CRDs ficarem estabelecidos antes de continuar.
 4. O bootstrap aplica a Application `solidarytech-observability-oci`. O kube-prometheus-stack tem `crds.enabled: false`: a Application não tenta gerenciar os mesmos CRDs que o release Helm separado.
+5. Se o GitHub Actions Secret `DD_API_KEY` estiver configurado, o workflow de bootstrap sincroniza-o sem exibi-lo para o Secret Kubernetes `datadog-secret` no namespace `observability`, com as chaves `api-key` e `site`. A variável opcional `DD_SITE` vem de GitHub Actions Variables e usa `datadoghq.com` como padrão. Sem `DD_API_KEY`, o bootstrap avisa e preserva qualquer Secret Datadog já existente. Veja a decisão de provisionamento e o procedimento de rotação no [runbook ITSM/AIOps](./itsm-aiops-postmortem-runbook.md).
+
+Nesta implementação, `DD_API_KEY` é recebido do GitHub Actions Secret conforme solicitado para o Passo 4, em vez de ser lido do OCI Vault como previa o baseline original do ACP-002. Isso coloca a credencial no escopo de confiança do workflow e no Secret Kubernetes resultante; o valor não é versionado nem gravado em logs. A sincronização acontece somente ao executar novamente o bootstrap, sem rotação contínua.
 
 O release dos CRDs é parte da infraestrutura necessária ao Operator. Não o desinstale: a documentação do chart alerta que a remoção pode excluir os CRDs e os recursos customizados dependentes.
 
@@ -252,7 +255,7 @@ As consultas a seguir são exemplos de operação para um ambiente autorizado; n
 
 ## 7. Trilha de observabilidade e próximo incremento
 
-Os Passos 1, 2 e 3 estão implementados no repositório; os Passos 1 e 2 têm validações locais descritas neste guia e o Passo 3 foi validado estaticamente/localmente, sem execução no OKE. O Passo 4 continua planejado.
+Os quatro passos estão implementados no repositório e têm validações locais. Isso não confirma implantação no OKE, ingestão no Datadog ou configuração efetiva das integrações Jira/Slack; essas validações externas permanecem pendentes.
 
 ```mermaid
 flowchart LR
@@ -260,7 +263,7 @@ flowchart LR
     OTEL["Passo 2: OTel Collector e instrumentação"]
     ALERT3A["Passo 3A: SLOs, PrometheusRule e Alertmanager"]
     ALERT3B["Passo 3B: workflow GitHub e Self-Healing"]
-    DD["Passo 4: Datadog Watchdog, Jira Service Management e Slack"]
+    DD["Passo 4: Datadog APM/Watchdog, Jira Service Management e Slack"]
     BASE --> OTEL --> ALERT3A --> ALERT3B --> DD
     OTEL -->|métricas| BASE
     OTEL -->|logs| BASE
@@ -271,7 +274,7 @@ flowchart LR
 | 2 | Implementado: Collector OTLP gRPC `4317` e HTTP `4318`; instrumentação dos serviços Python e Go | Métricas seguem para Prometheus e logs para Loki; melhora a observabilidade por aplicação sem substituir a coleta de infraestrutura. |
 | 3A | Implementado: SLOs, regras de alerta e Alertmanager enviando `repository_dispatch` ao GitHub | Usa métricas OTel e de Kubernetes; o token é lido do OCI Vault pelo Secret Kubernetes dedicado. |
 | 3B | Implementado: workflow consumidor, `kubectl rollout restart`, validação de saúde e sumário auditável | Libera TCP/6443 temporariamente para o IP `/32` do runner e revoga/verifica a regra em cleanup; a execução live no OKE não foi realizada. |
-| 4 | Planejado: Datadog APM/Distributed Tracing/Watchdog, Jira Service Management e integração Slack | O exporter Datadog só será ativado nesta etapa; `DD_API_KEY` e outros tokens devem permanecer no OCI Vault. |
+| 4 | Implementado no repositório: exporter Datadog em traces/métricas, APM/Watchdog e runbook de ITSM | `DD_API_KEY` do GitHub Actions Secret é sincronizado para `datadog-secret`; Prometheus e Loki permanecem ativos. O setup externo e a associação automatizada Jira/self-healing ainda precisam ser aplicados/validados nas respectivas contas. |
 
 ## 8. Passo 2, Etapa A: OpenTelemetry Collector
 
@@ -284,11 +287,11 @@ flowchart LR
     COL["OTel Collector<br/>memory_limiter, k8sattributes, batch"]
     PROM["Prometheus<br/>ServiceMonitor na porta 8889"]
     LOKI["Loki /otlp"]
-    DBG["Exporter debug<br/>saída do próprio Pod"]
+    DD["Datadog<br/>traces e métricas"]
     APP -->|OTLP| SVC --> COL
     COL -->|métricas| PROM
+    COL -->|traces e métricas| DD
     COL -->|logs| LOKI
-    COL -->|traces| DBG
 ```
 
 | Item | Configuração |
@@ -296,9 +299,10 @@ flowchart LR
 | Imagem | `otel/opentelemetry-collector-contrib:0.114.0`, multi-arch, com `nodeSelector` ARM64 |
 | Execução | Deployment com 1 réplica em modo gateway; `k8sattributes` associa telemetria aos Pods pelo IP da conexão ou por `k8s.pod.ip`/`k8s.pod.uid` |
 | RBAC | ClusterRole somente leitura (`get`, `list`, `watch`) em `pods`, `namespaces`, `nodes` e `replicasets` |
-| Métricas | Exporter `prometheus` em `0.0.0.0:8889`, prefixo `solidarytech_otel`, atributos de recurso convertidos em labels; raspado a cada 30s |
+| Métricas | Exporters `prometheus` em `0.0.0.0:8889` e `datadog` em paralelo; Prometheus mantém o prefixo `solidarytech_otel`, atributos de recurso convertidos em labels e raspagem a cada 30s |
 | Logs | Exporter `otlphttp/loki` para `http://loki.observability.svc.cluster.local:3100/otlp` |
-| Traces | Exporter `debug` (`verbosity: basic`), sem backend de armazenamento até o Passo 4 |
+| Traces | Exporters `datadog` e `debug` (`verbosity: basic`) em paralelo; o Datadog usa os nomes das spans como resource names e remapeia nomes HTTP comuns |
+| Credenciais Datadog | Variáveis `DD_API_KEY` e `DD_SITE` opcionais obtidas do Secret `datadog-secret`; sem chave válida o exporter não encerra o processo, enquanto Prometheus e Loki continuam configurados |
 | Saúde | Extensão `health_check` em `0.0.0.0:13133`, usada pelas probes |
 
 Limites de memória em três camadas: o container tem limite de 256Mi; `GOMEMLIMIT=190MiB` faz o runtime Go intensificar a coleta de lixo antes desse teto; e `memory_limiter` (primeiro processor de todos os pipelines, `limit_mib: 160`, `spike_limit_mib: 35`) passa a recusar dados acima de 125MiB e força GC ao atingir 160MiB, devolvendo erro aos clientes em vez de o Pod ser encerrado por OOM.
@@ -390,7 +394,7 @@ Os alertas críticos de 5xx e indisponibilidade têm labels `namespace`, `servic
 
 O Alertmanager `v0.35.1` usa o `webhook_configs.payload` para enviar diretamente ao endpoint `repository_dispatch` do repositório. O payload contém `event_type: solidarytech-self-healing` e os campos de `client_payload` `service`, `deployment`, `alert_name`, `severity` e `summary`. A autenticação Bearer lê o PAT do arquivo montado em `/etc/alertmanager/secrets/alertmanager-github-secret/github-token`; os cabeçalhos `Accept` e `X-GitHub-Api-Version` seguem o contrato da API GitHub.
 
-O workflow [.github/workflows/self-healing.yml](../.github/workflows/self-healing.yml) consome o evento e também permite execuções manuais auditáveis. A integração Slack e o fluxo ITSM/Jira continuam reservados para o Passo 4; o Passo 3 não configura nenhum dos dois.
+O workflow [.github/workflows/self-healing.yml](../.github/workflows/self-healing.yml) consome o evento e também permite execuções manuais auditáveis. O ciclo Datadog/Jira/Slack está descrito no [runbook ITSM/AIOps](./itsm-aiops-postmortem-runbook.md); essa integração externa não altera o mecanismo de alertas e self-healing do Passo 3.
 
 ### 10.3 PAT do GitHub no OCI Vault
 
@@ -415,3 +419,13 @@ Para uma demonstração controlada, prefira `workflow_dispatch`: selecione um mi
 Para demonstrar também a regra real e o `repository_dispatch`, use exclusivamente um OKE isolado de teste, com os mesmos nomes de namespace/Deployments e configuração de alertas, sem dados ou credenciais de produção. Introduza uma falha transitória e reversível apenas no workload de teste, mantendo `spec.replicas >= 1`, que deixe todas as réplicas indisponíveis por mais de um minuto e que seja corrigida por reiniciar os Pods. A regra atual só observa os três Deployments nomeados no namespace `solidarytech`; um Pod genérico ou em outro namespace não a aciona. Não escale o Deployment para zero: além de deixar a falha persistente, isso não é corrigido por `rollout restart` e o workflow recusa esse estado. Não provoque falhas no PostgreSQL/SQS/DynamoDB, não modifique configuração GitOps de produção e não use dados reais para a demonstração. Se não houver um ambiente isolado, use somente `workflow_dispatch` e valide o caminho de alerta por inspeção do estado no Grafana.
 
 As alterações do Passo 3 estão implementadas e podem ser validadas localmente no repositório; isso não afirma que o workflow tenha sido executado ou que a recuperação tenha sido validada no OKE.
+
+## 11. Passo 4: Datadog APM, Watchdog e ITSM
+
+O exporter Datadog do Collector contrib `0.114.0` recebe traces e métricas em paralelo aos exporters Prometheus e Loki. Como essa versão exige uma chave não vazia durante a validação de configuração mesmo com `api.fail_on_invalid_key: false`, o Collector usa o fallback não secreto `not-configured` quando `DD_API_KEY` não está definida. Assim o Collector não encerra na inicialização; sem uma chave válida, a exportação Datadog não terá sucesso, mas os backends open-source continuam configurados. Os logs continuam sendo enviados somente ao Loki.
+
+O bootstrap usa o GitHub Actions Secret `DD_API_KEY` e a variável opcional `DD_SITE`, sincronizados para `datadog-secret`. Essa opção de provisionamento foi solicitada para este Passo 4 e difere do baseline de segredo no OCI Vault; a análise e os trade-offs estão documentados no [runbook ITSM/AIOps](./itsm-aiops-postmortem-runbook.md).
+
+O mapa e as traces que o APM consegue exibir são limitados à instrumentação existente: há spans HTTP nos três serviços, spans PostgreSQL no `ngo-service` e spans DynamoDB no `volunteer-service`. O `donation-service` não tem instrumentação SQL nem spans do cliente SQS neste repositório; por isso, o mapa não deve ser interpretado como cobertura de dependências completa. Alterar essa instrumentação está fora do escopo atual, que preserva os arquivos em `services/`.
+
+O guia de arquitetura do ciclo Datadog Watchdog/Monitor -> Jira Service Management -> Slack, os requisitos de associação de recuperação ao incidente e o template de post-mortem estão no [runbook ITSM/AIOps](./itsm-aiops-postmortem-runbook.md). As regras e conexões nas contas Datadog, Jira e Slack precisam ser configuradas e verificadas fora deste repositório.

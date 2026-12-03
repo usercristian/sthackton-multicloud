@@ -35,6 +35,18 @@ spec:
           args:
             - --config=/conf/config.yaml
           env:
+            - name: DD_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: datadog-secret
+                  key: api-key
+                  optional: true
+            - name: DD_SITE
+              valueFrom:
+                secretKeyRef:
+                  name: datadog-secret
+                  key: site
+                  optional: true
             # Soft limit for the Go runtime, below the 256Mi container limit,
             # so garbage collection runs before the kernel OOM killer.
             - name: GOMEMLIMIT

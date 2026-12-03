@@ -343,6 +343,9 @@ jobs:
 
       - name: Executar bootstrap GitOps
         id: bootstrap
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_SITE: ${{ vars.DD_SITE || 'datadoghq.com' }}
         run: |
           chmod +x infra/scripts/oci-oke-gitops-bootstrap.sh
           ./infra/scripts/oci-oke-gitops-bootstrap.sh

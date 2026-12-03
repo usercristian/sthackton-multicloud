@@ -23,6 +23,7 @@ cleanup() {
   unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
   unset ARGOCD_ADMIN_PASSWORD ARGOCD_ADMIN_PASSWORD_HASH GRAFANA_ADMIN_PASSWORD
   unset GITHUB_SELF_HEALING_TOKEN
+  unset DD_API_KEY DD_SITE
   unset EXISTING_ADMIN_PASSWORD_HASH EXISTING_ADMIN_PASSWORD_HASH_BASE64
   unset ARGOCD_SECRET_JSON
   if [[ -n "${ARGOCD_SECRET_PATCH_FILE:-}" ]]; then
@@ -329,6 +330,20 @@ unset EXISTING_ADMIN_PASSWORD_HASH EXISTING_ADMIN_PASSWORD_HASH_BASE64
 unset ARGOCD_SECRET_JSON
 
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+DD_SITE="${DD_SITE:-datadoghq.com}"
+if [[ -n "${DD_API_KEY:-}" ]]; then
+  kubectl create secret generic datadog-secret \
+    --namespace observability \
+    --from-literal="api-key=${DD_API_KEY}" \
+    --from-literal="site=${DD_SITE}" \
+    --dry-run=client \
+    -o yaml | kubectl apply -f - >/dev/null
+  echo "Secret Datadog sincronizado no namespace observability."
+else
+  echo "Aviso: DD_API_KEY ausente; Secret datadog-secret não foi alterado."
+fi
+unset DD_API_KEY DD_SITE
+
 GRAFANA_ADMIN_PASSWORD=$(get_secret_value "${GRAFANA_ADMIN_PASSWORD_SECRET_NAME}")
 if [[ -z "${GRAFANA_ADMIN_PASSWORD}" ]]; then
   echo "ERRO: A senha administrativa do Grafana retornada pelo Vault está vazia." >&2

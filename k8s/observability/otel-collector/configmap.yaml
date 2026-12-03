@@ -66,10 +66,24 @@ data:
       otlphttp/loki:
         endpoint: http://loki.observability.svc.cluster.local:3100/otlp
 
-      # Traces are only validated in the Collector output until a tracing
-      # backend is enabled in Step 4 of ACP-002.
       debug:
         verbosity: basic
+
+      datadog:
+        api:
+          # The exporter requires a non-empty key during config validation.
+          key: "${env:DD_API_KEY:-not-configured}"
+          site: "${env:DD_SITE:-datadoghq.com}"
+          fail_on_invalid_key: false
+        traces:
+          span_name_as_resource_name: true
+          span_name_remappings:
+            "GET /ngos": "ngo.get"
+            "POST /ngos": "ngo.create"
+            "GET /volunteers/<int:ngo_id>": "volunteer.list"
+            "POST /volunteers": "volunteer.create"
+            "GET /donations": "donation.list"
+            "POST /donations": "donation.create"
 
     service:
       extensions: [health_check]
@@ -77,11 +91,11 @@ data:
         traces:
           receivers: [otlp]
           processors: [memory_limiter, k8sattributes, batch]
-          exporters: [debug]
+          exporters: [debug, datadog]
         metrics:
           receivers: [otlp]
           processors: [memory_limiter, k8sattributes, batch]
-          exporters: [prometheus]
+          exporters: [prometheus, datadog]
         logs:
           receivers: [otlp]
           processors: [memory_limiter, k8sattributes, batch]
