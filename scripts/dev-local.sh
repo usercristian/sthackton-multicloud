@@ -81,7 +81,7 @@ Usage: ./scripts/dev-local.sh <up|down|reset|logs|ps|smoke-test> [service...]
   reset       Stop services and remove local volumes
   logs        Show recent logs; pass --follow to keep following
   ps          Show service status
-  smoke-test  Start services and exercise health and CRUD endpoints
+  smoke-test  Exercise health and CRUD endpoints (requires up)
 EOF
 }
 
@@ -91,7 +91,7 @@ shift || true
 case "$command" in
   up)
     ensure_env_file
-    docker compose up -d --build
+    docker compose up -d --build --quiet-pull
     ;;
   down)
     ensure_env_file
@@ -111,7 +111,6 @@ case "$command" in
     ;;
   smoke-test)
     ensure_env_file
-    docker compose up -d --build
     smoke_test
     ;;
   -h|--help|help)

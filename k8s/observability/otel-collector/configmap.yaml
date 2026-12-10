@@ -55,6 +55,18 @@ data:
         send_batch_size: 512
         timeout: 5s
 
+    connectors:
+      datadog/connector:
+        traces:
+          span_name_as_resource_name: true
+          span_name_remappings:
+            "GET /ngos": "ngo.get"
+            "POST /ngos": "ngo.create"
+            "GET /volunteers/<int:ngo_id>": "volunteer.list"
+            "POST /volunteers": "volunteer.create"
+            "GET /donations": "donation.list"
+            "POST /donations": "donation.create"
+
     exporters:
       prometheus:
         endpoint: 0.0.0.0:8889
@@ -91,9 +103,13 @@ data:
         traces:
           receivers: [otlp]
           processors: [memory_limiter, k8sattributes, batch]
-          exporters: [debug, datadog]
+          exporters: [debug, datadog/connector]
+        traces/datadog:
+          receivers: [datadog/connector]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [datadog]
         metrics:
-          receivers: [otlp]
+          receivers: [otlp, datadog/connector]
           processors: [memory_limiter, k8sattributes, batch]
           exporters: [prometheus, datadog]
         logs:

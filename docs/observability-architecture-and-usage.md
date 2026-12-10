@@ -285,12 +285,17 @@ flowchart LR
     APP["ngo-service, volunteer-service e donation-service"]
     SVC["Service otel-collector<br/>4317 gRPC / 4318 HTTP"]
     COL["OTel Collector<br/>memory_limiter, k8sattributes, batch"]
+    DDC["datadog/connector<br/>APM trace metrics"]
     PROM["Prometheus<br/>ServiceMonitor na porta 8889"]
     LOKI["Loki /otlp"]
-    DD["Datadog<br/>traces e métricas"]
+    DD["Datadog exporter"]
     APP -->|OTLP| SVC --> COL
     COL -->|métricas| PROM
-    COL -->|traces e métricas| DD
+    COL -->|traces| DDC
+    DDC -->|traces| DD
+    DDC -->|trace metrics| PROM
+    DDC -->|trace metrics| DD
+    COL -->|métricas OTLP| DD
     COL -->|logs| LOKI
 ```
 
@@ -299,11 +304,13 @@ flowchart LR
 | Imagem | `otel/opentelemetry-collector-contrib:0.114.0`, multi-arch, com `nodeSelector` ARM64 |
 | Execução | Deployment com 1 réplica em modo gateway; `k8sattributes` associa telemetria aos Pods pelo IP da conexão ou por `k8s.pod.ip`/`k8s.pod.uid` |
 | RBAC | ClusterRole somente leitura (`get`, `list`, `watch`) em `pods`, `namespaces`, `nodes` e `replicasets` |
-| Métricas | Exporters `prometheus` em `0.0.0.0:8889` e `datadog` em paralelo; Prometheus mantém o prefixo `solidarytech_otel`, atributos de recurso convertidos em labels e raspagem a cada 30s |
+| Métricas | Exporters `prometheus` em `0.0.0.0:8889` e `datadog` em paralelo; o receiver de métricas também consome `datadog/connector` para enviar métricas APM `trace.*`; Prometheus mantém o prefixo `solidarytech_otel`, atributos de recurso convertidos em labels e raspagem a cada 30s |
 | Logs | Exporter `otlphttp/loki` para `http://loki.observability.svc.cluster.local:3100/otlp` |
-| Traces | Exporters `datadog` e `debug` (`verbosity: basic`) em paralelo; o Datadog usa os nomes das spans como resource names e remapeia nomes HTTP comuns |
+| Traces | Exporters `debug` (`verbosity: basic`) e `datadog/connector` no pipeline de entrada; o connector calcula trace metrics antes de encaminhar os traces ao pipeline/exporter Datadog e aplica os remapeamentos de nomes HTTP |
 | Credenciais Datadog | Variáveis `DD_API_KEY` e `DD_SITE` opcionais obtidas do Secret `datadog-secret`; sem chave válida o exporter não encerra o processo, enquanto Prometheus e Loki continuam configurados |
 | Saúde | Extensão `health_check` em `0.0.0.0:13133`, usada pelas probes |
+
+O `datadog/connector` é configurado como exporter do pipeline de traces e receiver do pipeline de métricas. Isso produz as métricas APM agregadas a partir dos spans sem depender do feature gate `exporter.datadogexporter.DisableAPMStats`; um pipeline de traces separado encaminha os spans processados ao exporter Datadog.
 
 Limites de memória em três camadas: o container tem limite de 256Mi; `GOMEMLIMIT=190MiB` faz o runtime Go intensificar a coleta de lixo antes desse teto; e `memory_limiter` (primeiro processor de todos os pipelines, `limit_mib: 160`, `spike_limit_mib: 35`) passa a recusar dados acima de 125MiB e força GC ao atingir 160MiB, devolvendo erro aos clientes em vez de o Pod ser encerrado por OOM.
 

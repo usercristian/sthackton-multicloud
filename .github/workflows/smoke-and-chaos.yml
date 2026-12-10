@@ -54,6 +54,7 @@ jobs:
       SUPPRESS_LABEL_WARNING: "True"
     steps:
       - name: Checkout do código
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Validar inputs e confirmação de chaos
@@ -93,24 +94,29 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Preparar Python para OCI CLI
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Instalar OCI CLI
+        id: install-oci-cli
         run: python -m pip install --disable-pip-version-check oci-cli
 
       - name: Setup Terraform
+        id: setup-terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.12.0"
 
       - name: Setup kubectl
+        id: setup-kubectl
         uses: azure/setup-kubectl@v4
         with:
           version: v1.36.4
 
       - name: Configurar OCI CLI e credenciais temporárias
+        id: configure-oci
         env:
           OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
         run: |
@@ -249,6 +255,7 @@ jobs:
           echo "Regra temporária TCP/6443 criada ou já existente para esta execução."
 
       - name: Gerar kubeconfig do OKE
+        id: kubeconfig
         env:
           OKE_CLUSTER_ID: ${{ steps.cluster.outputs.oke_cluster_id }}
         run: |
@@ -305,6 +312,39 @@ jobs:
         run: |
           set -euo pipefail
 
+          http_request() {
+            local method="$1"
+            local url="$2"
+            local response_file status curl_status status_number
+
+            response_file=$(mktemp "${RUNNER_TEMP}/health-response.XXXXXX")
+            if status=$(curl --silent --show-error \
+              --connect-timeout 3 --max-time 3 \
+              --output "${response_file}" \
+              --write-out '%{http_code}' \
+              --request "${method}" "${url}"); then
+              curl_status=0
+            else
+              curl_status=$?
+            fi
+            status="${status:-000}"
+            printf 'HTTP %s %s -> %s\n' "${method}" "${url}" "${status}" >&2
+
+            if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
+              status="000"
+            fi
+            status_number=$((10#${status}))
+            if (( curl_status != 0 || status_number < 200 || status_number >= 300 )); then
+              echo "Response body:" >&2
+              cat "${response_file}" >&2
+              rm -f "${response_file}"
+              return 1
+            fi
+
+            cat "${response_file}"
+            rm -f "${response_file}"
+          }
+
           check_health() {
             local service="$1"
             local local_port="$2"
@@ -323,8 +363,8 @@ jobs:
             pid=$!
             response=""
             for attempt in {1..20}; do
-              if response=$(curl --fail --silent --max-time 3 \
-                "http://127.0.0.1:${local_port}/health" 2>/dev/null) &&
+              if response=$(http_request GET \
+                "http://127.0.0.1:${local_port}/health") &&
                 jq -e '.status == "ok"' <<<"${response}" >/dev/null; then
                 break
               fi
@@ -356,6 +396,63 @@ jobs:
           CALLS=0
           LAST_NGO_ID=""
 
+          http_request() {
+            local method="$1"
+            local url="$2"
+            local payload="${3:-}"
+            local response_file status curl_status status_number
+            local -a curl_args
+
+            response_file=$(mktemp "${RUNNER_TEMP}/http-response.XXXXXX")
+            curl_args=(
+              --silent
+              --show-error
+              --connect-timeout 5
+              --max-time 15
+              --output "${response_file}"
+              --write-out '%{http_code}'
+            )
+            case "${method}" in
+              GET)
+                ;;
+              POST)
+                if [[ -z "${payload}" ]]; then
+                  echo "Payload ausente para POST ${url}." >&2
+                  rm -f "${response_file}"
+                  return 2
+                fi
+                curl_args+=(--header 'Content-Type: application/json' --data "${payload}")
+                ;;
+              *)
+                echo "Método HTTP não permitido: ${method}" >&2
+                rm -f "${response_file}"
+                return 2
+                ;;
+            esac
+
+            if status=$(curl "${curl_args[@]}" --request "${method}" "${url}"); then
+              curl_status=0
+            else
+              curl_status=$?
+            fi
+            status="${status:-000}"
+            printf 'HTTP %s %s -> %s\n' "${method}" "${url}" "${status}" >&2
+
+            if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
+              status="000"
+            fi
+            status_number=$((10#${status}))
+            if (( curl_status != 0 || status_number < 200 || status_number >= 300 )); then
+              echo "Response body:" >&2
+              cat "${response_file}" >&2
+              rm -f "${response_file}"
+              return 1
+            fi
+
+            cat "${response_file}"
+            rm -f "${response_file}"
+          }
+
           for iteration in $(seq 1 "${ITERATIONS}"); do
             TEST_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${iteration}"
             NGO_EMAIL="apm-ngo-${TEST_ID}@example.test"
@@ -365,46 +462,37 @@ jobs:
               --arg name "APM smoke NGO ${TEST_ID}" \
               --arg email "${NGO_EMAIL}" \
               '{name: $name, email: $email, cause: "APM smoke", city: "CI"}')
-            NGO_RESPONSE=$(curl --fail --silent --show-error \
-              --connect-timeout 5 --max-time 15 \
-              -H 'Content-Type: application/json' \
-              --data "${NGO_PAYLOAD}" \
-              "${BASE_URL}/ngos")
+            NGO_RESPONSE=$(http_request POST "${BASE_URL}/ngos" "${NGO_PAYLOAD}")
             NGO_ID=$(jq -er '.id | select(type == "number")' <<<"${NGO_RESPONSE}")
             if [[ ! "${NGO_ID}" =~ ^[0-9]+$ ]]; then
               echo "POST /ngos não retornou um id numérico." >&2
               exit 1
             fi
-            curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
-              "${BASE_URL}/ngos" >/dev/null
+            NGO_LIST_RESPONSE=$(http_request GET "${BASE_URL}/ngos")
+            jq -e 'type == "array"' <<<"${NGO_LIST_RESPONSE}" >/dev/null
 
             VOLUNTEER_PAYLOAD=$(jq -nc \
               --arg name "APM smoke volunteer ${TEST_ID}" \
               --arg email "${VOLUNTEER_EMAIL}" \
               --argjson ngo_id "${NGO_ID}" \
               '{name: $name, email: $email, ngo_id: $ngo_id}')
-            VOLUNTEER_RESPONSE=$(curl --fail --silent --show-error \
-              --connect-timeout 5 --max-time 15 \
-              -H 'Content-Type: application/json' \
-              --data "${VOLUNTEER_PAYLOAD}" \
-              "${BASE_URL}/volunteers")
+            VOLUNTEER_RESPONSE=$(http_request POST "${BASE_URL}/volunteers" \
+              "${VOLUNTEER_PAYLOAD}")
             jq -e '.volunteer_id | type == "string" and length > 0' \
               <<<"${VOLUNTEER_RESPONSE}" >/dev/null
-            curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
-              "${BASE_URL}/volunteers/${NGO_ID}" >/dev/null
+            VOLUNTEER_LIST_RESPONSE=$(http_request GET \
+              "${BASE_URL}/volunteers/${NGO_ID}")
+            jq -e 'type == "array"' <<<"${VOLUNTEER_LIST_RESPONSE}" >/dev/null
 
             DONATION_PAYLOAD=$(jq -nc \
               --argjson ngo_id "${NGO_ID}" \
               --arg donor_name "APM smoke donor ${TEST_ID}" \
               '{ngo_id: $ngo_id, amount: 1.25, donor_name: $donor_name}')
-            DONATION_RESPONSE=$(curl --fail --silent --show-error \
-              --connect-timeout 5 --max-time 15 \
-              -H 'Content-Type: application/json' \
-              --data "${DONATION_PAYLOAD}" \
-              "${BASE_URL}/donations")
+            DONATION_RESPONSE=$(http_request POST "${BASE_URL}/donations" \
+              "${DONATION_PAYLOAD}")
             jq -e '.status == "APPROVED"' <<<"${DONATION_RESPONSE}" >/dev/null
-            curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
-              "${BASE_URL}/donations" >/dev/null
+            DONATION_LIST_RESPONSE=$(http_request GET "${BASE_URL}/donations")
+            jq -e 'type == "array"' <<<"${DONATION_LIST_RESPONSE}" >/dev/null
 
             CALLS=$((CALLS + 6))
             LAST_NGO_ID="${NGO_ID}"
@@ -586,6 +674,113 @@ jobs:
           echo "restored=true" >> "${GITHUB_OUTPUT}"
           echo "fallback_used=${FALLBACK_USED}" >> "${GITHUB_OUTPUT}"
 
+      - name: Coletar diagnóstico de pods e jobs após falha
+        id: pod-diagnostics
+        if: failure()
+        run: |
+          set -euo pipefail
+          set +x
+          DIAGNOSTICS_FILE="${RUNNER_TEMP}/solidarytech-pod-diagnostics.txt"
+          POD_LIST_FILE="${RUNNER_TEMP}/solidarytech-pod-list.txt"
+          : > "${DIAGNOSTICS_FILE}"
+
+          {
+            echo "Pods e Jobs no namespace solidarytech:"
+            kubectl get pods,jobs -n solidarytech || \
+              echo "Falha ao consultar pods/jobs; consulte os logs desta etapa."
+            echo
+            echo "Logs dos pods (todos os containers, últimas 40 linhas):"
+          } >> "${DIAGNOSTICS_FILE}" 2>&1
+
+          if kubectl get pods -n solidarytech -o name \
+            > "${POD_LIST_FILE}" 2>> "${DIAGNOSTICS_FILE}"; then
+            if [[ -s "${POD_LIST_FILE}" ]]; then
+              while IFS= read -r pod; do
+                [[ -n "${pod}" ]] || continue
+                printf '\n--- %s ---\n' "${pod}" >> "${DIAGNOSTICS_FILE}"
+                kubectl logs -n solidarytech "${pod}" \
+                  --all-containers=true --tail=40 \
+                  >> "${DIAGNOSTICS_FILE}" 2>&1 || \
+                  printf '[Falha ao coletar logs de %s]\n' "${pod}" \
+                    >> "${DIAGNOSTICS_FILE}"
+              done < "${POD_LIST_FILE}"
+            else
+              echo "Nenhum pod encontrado no namespace solidarytech." \
+                >> "${DIAGNOSTICS_FILE}"
+            fi
+          else
+            echo "Falha ao listar pods do namespace solidarytech." \
+              >> "${DIAGNOSTICS_FILE}"
+          fi
+
+          python3 - "${DIAGNOSTICS_FILE}" "${GITHUB_STEP_SUMMARY}" <<'PY'
+          import html
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          diagnostics = Path(sys.argv[1]).read_text(errors="replace")
+          patterns = (
+              (
+                  re.compile(
+                      r'-----BEGIN [^-]*PRIVATE KEY-----.*?'
+                      r'-----END [^-]*PRIVATE KEY-----',
+                      re.DOTALL,
+                  ),
+                  "[REDACTED PRIVATE KEY]",
+              ),
+              (
+                  re.compile(
+                      r'(?i)(["\']?(?:password|passwd|secret|token|authorization|'
+                      r'access[_-]?key|secret[_-]?key|client[_-]?secret|credential|'
+                      r'private[_-]?key)["\']?\s*[:=]\s*)'
+                      r'(?:(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*|'
+                      r'"[^"]*"|\'[^\']*\'|[^\s,;]+)'
+                  ),
+                  r'\1"[REDACTED]"',
+              ),
+              (re.compile(r'\bAKIA[0-9A-Z]{16}\b'), "[REDACTED AWS ACCESS KEY]"),
+              (
+                  re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*'),
+                  "Bearer [REDACTED]",
+              ),
+              (
+                  re.compile(
+                      r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.'
+                      r'[A-Za-z0-9_-]*\b'
+                  ),
+                  "[REDACTED JWT]",
+              ),
+              (
+                  re.compile(r'(https?://[^:/@\s]+:)[^@\s]+(@)'),
+                  r'\1[REDACTED]\2',
+              ),
+          )
+          for pattern, replacement in patterns:
+              diagnostics = pattern.sub(replacement, diagnostics)
+
+          for name in (
+              "OCI_CLI_TENANCY",
+              "OCI_CLI_USER",
+              "OCI_CLI_FINGERPRINT",
+              "OCI_CLI_COMPARTMENT",
+              "OCI_CLI_REGION",
+          ):
+              value = os.environ.get(name)
+              if value:
+                  diagnostics = diagnostics.replace(value, "[REDACTED]")
+
+          with Path(sys.argv[2]).open("a") as summary:
+              summary.write(
+                  "## Diagnóstico automático de pods e jobs\n\n"
+                  "<details><summary>Pods, jobs e logs recentes "
+                  "(valores sensíveis redigidos)</summary><pre>\n"
+              )
+              summary.write(html.escape(diagnostics))
+              summary.write("\n</pre></details>\n\n")
+          PY
+
       - name: Revogar TCP/6443 e limpar credenciais temporárias
         id: cleanup
         if: always()
@@ -681,6 +876,24 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
+          DIAGNOSTICS_STATUS: ${{ steps.pod-diagnostics.outcome }}
+          CHECKOUT_STATUS: ${{ steps.checkout.outcome }}
+          INPUTS_STATUS: ${{ steps.inputs.outcome }}
+          PYTHON_STATUS: ${{ steps.setup-python.outcome }}
+          OCI_CLI_STATUS: ${{ steps.install-oci-cli.outcome }}
+          TERRAFORM_SETUP_STATUS: ${{ steps.setup-terraform.outcome }}
+          KUBECTL_SETUP_STATUS: ${{ steps.setup-kubectl.outcome }}
+          CREDENTIALS_STATUS: ${{ steps.configure-oci.outcome }}
+          CLUSTER_STATUS: ${{ steps.cluster.outcome }}
+          SECURITY_STATUS: ${{ steps.security-access.outcome }}
+          KUBECONFIG_STATUS: ${{ steps.kubeconfig.outcome }}
+          ENDPOINT_STATUS: ${{ steps.endpoint.outcome }}
+          HEALTH_STEP_STATUS: ${{ steps.health.outcome }}
+          APM_STEP_STATUS: ${{ steps.apm-traffic.outcome }}
+          CHAOS_STEP_STATUS: ${{ steps.chaos.outcome }}
+          RECOVERY_STEP_STATUS: ${{ steps.recovery.outcome }}
+          FALLBACK_STEP_STATUS: ${{ steps.fallback.outcome }}
+          CLEANUP_STEP_STATUS: ${{ steps.cleanup.outcome }}
           MODE: ${{ steps.inputs.outputs.mode }}
           ITERATIONS: ${{ steps.apm-traffic.outputs.iterations }}
           HTTP_CALLS: ${{ steps.apm-traffic.outputs.http_calls }}
@@ -696,12 +909,70 @@ jobs:
           SECURITY_ACCESS: ${{ steps.cleanup.outputs.security_access }}
         run: |
           set -u
+          status_label() {
+            case "$1" in
+              success) printf 'sucesso' ;;
+              failure|cancelled) printf 'falha' ;;
+              skipped|'') printf 'ignorado' ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          status_detail() {
+            case "$1" in
+              success) printf 'Concluído sem erro.' ;;
+              failure|cancelled) printf 'Consulte os logs desta etapa para localizar a causa.' ;;
+              skipped|'') printf 'Não executada devido a falha anterior ou modo selecionado.' ;;
+              *) printf 'Consulte os logs desta etapa.' ;;
+            esac
+          }
           {
-            echo "## Smoke, APM e chaos OKE"
+            echo "## Status das etapas — Smoke, APM e chaos OKE"
+            echo
+            echo "| Job/etapa | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| Job remote-validation | %s | %s |\n' \
+              "$(status_label "${JOB_STATUS}")" "$(status_detail "${JOB_STATUS}")"
+            printf '| Diagnóstico de pods/jobs | %s | %s |\n' \
+              "$(status_label "${DIAGNOSTICS_STATUS}")" "$(status_detail "${DIAGNOSTICS_STATUS}")"
+            printf '| Checkout | %s | %s |\n' \
+              "$(status_label "${CHECKOUT_STATUS}")" "$(status_detail "${CHECKOUT_STATUS}")"
+            printf '| Validar inputs | %s | %s |\n' \
+              "$(status_label "${INPUTS_STATUS}")" "$(status_detail "${INPUTS_STATUS}")"
+            printf '| Setup Python | %s | %s |\n' \
+              "$(status_label "${PYTHON_STATUS}")" "$(status_detail "${PYTHON_STATUS}")"
+            printf '| Instalar OCI CLI | %s | %s |\n' \
+              "$(status_label "${OCI_CLI_STATUS}")" "$(status_detail "${OCI_CLI_STATUS}")"
+            printf '| Setup Terraform | %s | %s |\n' \
+              "$(status_label "${TERRAFORM_SETUP_STATUS}")" "$(status_detail "${TERRAFORM_SETUP_STATUS}")"
+            printf '| Setup kubectl | %s | %s |\n' \
+              "$(status_label "${KUBECTL_SETUP_STATUS}")" "$(status_detail "${KUBECTL_SETUP_STATUS}")"
+            printf '| Configurar credenciais | %s | %s |\n' \
+              "$(status_label "${CREDENTIALS_STATUS}")" "$(status_detail "${CREDENTIALS_STATUS}")"
+            printf '| Ler state/cluster | %s | %s |\n' \
+              "$(status_label "${CLUSTER_STATUS}")" "$(status_detail "${CLUSTER_STATUS}")"
+            printf '| Acesso TCP/6443 | %s | %s |\n' \
+              "$(status_label "${SECURITY_STATUS}")" "$(status_detail "${SECURITY_STATUS}")"
+            printf '| Kubeconfig | %s | %s |\n' \
+              "$(status_label "${KUBECONFIG_STATUS}")" "$(status_detail "${KUBECONFIG_STATUS}")"
+            printf '| Descobrir Ingress/Datadog | %s | %s |\n' \
+              "$(status_label "${ENDPOINT_STATUS}")" "$(status_detail "${ENDPOINT_STATUS}")"
+            printf '| Health checks | %s | %s |\n' \
+              "$(status_label "${HEALTH_STEP_STATUS}")" "$(status_detail "${HEALTH_STEP_STATUS}")"
+            printf '| Tráfego APM | %s | %s |\n' \
+              "$(status_label "${APM_STEP_STATUS}")" "$(status_detail "${APM_STEP_STATUS}")"
+            printf '| Chaos controlado | %s | %s |\n' \
+              "$(status_label "${CHAOS_STEP_STATUS}")" "$(status_detail "${CHAOS_STEP_STATUS}")"
+            printf '| Aguardar self-healing | %s | %s |\n' \
+              "$(status_label "${RECOVERY_STEP_STATUS}")" "$(status_detail "${RECOVERY_STEP_STATUS}")"
+            printf '| Fallback de restauração | %s | %s |\n' \
+              "$(status_label "${FALLBACK_STEP_STATUS}")" "$(status_detail "${FALLBACK_STEP_STATUS}")"
+            printf '| Revogar acesso/limpar credenciais | %s | %s |\n' \
+              "$(status_label "${CLEANUP_STEP_STATUS}")" "$(status_detail "${CLEANUP_STEP_STATUS}")"
+            echo
+            echo "## Resultado dos testes"
             echo
             echo "| Verificação | Resultado |"
             echo "|---|---|"
-            echo "| Job | \`${JOB_STATUS}\` |"
             echo "| Modo | \`${MODE:-não validado}\` |"
             echo "| Ingress | \`${BASE_URL:-não descoberto}\` |"
             echo "| Health checks | \`${HEALTH_STATUS:-não concluídos}\` |"

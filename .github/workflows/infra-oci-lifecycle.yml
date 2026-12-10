@@ -45,3 +45,29 @@ jobs:
       state_bucket: "solidarytech-tfstate-prod"
       state_key: "oci-prod/terraform.tfstate"
     secrets: inherit
+
+  execution-summary:
+    name: Resumo do ciclo de infraestrutura
+    if: always()
+    needs: oci-prod
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar status do workflow
+        if: always()
+        env:
+          OCI_PROD_STATUS: ${{ needs.oci-prod.result }}
+        run: |
+          set -u
+          case "${OCI_PROD_STATUS}" in
+            success) STATUS="sucesso"; DETAIL="Consulte também o resumo detalhado do workflow Terraform reutilizável." ;;
+            failure|cancelled) STATUS="falha"; DETAIL="Abra os logs do job oci-prod e do resumo Terraform reutilizável para localizar a etapa." ;;
+            skipped|'') STATUS="ignorado"; DETAIL="Job não executado devido a condição ou dependência." ;;
+            *) STATUS="${OCI_PROD_STATUS}"; DETAIL="Consulte os logs do job oci-prod." ;;
+          esac
+          {
+            echo "## Resumo do ciclo OCI"
+            echo
+            echo "| Job | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| oci-prod | %s | %s |\n' "${STATUS}" "${DETAIL}"
+          } >> "${GITHUB_STEP_SUMMARY}"

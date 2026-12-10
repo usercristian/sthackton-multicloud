@@ -39,6 +39,12 @@ jobs:
   unit-and-static-validation:
     name: Unit tests and static validation
     runs-on: ubuntu-latest
+    outputs:
+      python_tests: ${{ steps.python_tests.outcome }}
+      go_tests: ${{ steps.go_tests.outcome }}
+      shell_validation: ${{ steps.shell_validation.outcome }}
+      compose_validation: ${{ steps.compose_validation.outcome }}
+      kustomize_validation: ${{ steps.kustomize_validation.outcome }}
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -61,18 +67,22 @@ jobs:
             pytest
 
       - name: Testes unitários Python
+        id: python_tests
         run: |
           python -m pytest services/ngo-service/tests -v
           python -m pytest services/volunteer-service/tests -v
 
       - name: Testes Go com detector de race
+        id: go_tests
         working-directory: services/donation-service
         run: go test -race -v ./...
 
       - name: Validar sintaxe dos scripts shell
+        id: shell_validation
         run: find infra scripts -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
 
       - name: Validar configuração do Docker Compose
+        id: compose_validation
         run: docker compose --env-file .env.example config -q
 
       - name: Instalar Kustomize
@@ -81,12 +91,17 @@ jobs:
           go install sigs.k8s.io/kustomize/kustomize/v5@v5.6.0
 
       - name: Validar overlay OCI de produção
+        id: kustomize_validation
         run: kustomize build k8s/overlays/oci-prod --load-restrictor LoadRestrictionsNone >/dev/null
 
   local-compose-integration:
     name: Local Docker Compose integration
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      compose_up: ${{ steps.compose_up.outcome }}
+      smoke_test: ${{ steps.compose_smoke.outcome }}
+      cleanup: ${{ steps.compose_cleanup.outcome }}
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -95,9 +110,11 @@ jobs:
         run: cp .env.example .env
 
       - name: Subir serviços locais
-        run: ./scripts/dev-local.sh up
+        id: compose_up
+        run: docker compose up -d --build --quiet-pull
 
       - name: Executar smoke test integrado
+        id: compose_smoke
         run: ./scripts/dev-local.sh smoke-test
 
       - name: Exibir logs em caso de falha
@@ -105,6 +122,7 @@ jobs:
         run: ./scripts/dev-local.sh logs
 
       - name: Parar serviços e remover volumes de teste
+        id: compose_cleanup
         if: always()
         run: ./scripts/dev-local.sh reset
 
@@ -288,3 +306,91 @@ jobs:
           git commit -m "chore(gitops): update image tags to ${SHORT_SHA} [skip ci]"
           git pull --rebase origin master
           git push origin HEAD:master
+
+  execution-summary:
+    name: Resumo consolidado da execução
+    if: always()
+    needs:
+      - unit-and-static-validation
+      - local-compose-integration
+      - detect-changes
+      - donation-service
+      - ngo-service
+      - volunteer-service
+      - update-gitops-manifests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar status de jobs e detalhes
+        if: always()
+        env:
+          UNIT_STATUS: ${{ needs['unit-and-static-validation'].result }}
+          COMPOSE_STATUS: ${{ needs['local-compose-integration'].result }}
+          PYTEST_STATUS: ${{ needs['unit-and-static-validation'].outputs.python_tests }}
+          GO_TEST_STATUS: ${{ needs['unit-and-static-validation'].outputs.go_tests }}
+          SHELL_STATUS: ${{ needs['unit-and-static-validation'].outputs.shell_validation }}
+          COMPOSE_CONFIG_STATUS: ${{ needs['unit-and-static-validation'].outputs.compose_validation }}
+          KUSTOMIZE_STATUS: ${{ needs['unit-and-static-validation'].outputs.kustomize_validation }}
+          LOCAL_UP_STATUS: ${{ needs['local-compose-integration'].outputs.compose_up }}
+          LOCAL_SMOKE_STATUS: ${{ needs['local-compose-integration'].outputs.smoke_test }}
+          LOCAL_CLEANUP_STATUS: ${{ needs['local-compose-integration'].outputs.cleanup }}
+          SCOPE_STATUS: ${{ needs['detect-changes'].result }}
+          DONATION_STATUS: ${{ needs['donation-service'].result }}
+          NGO_STATUS: ${{ needs['ngo-service'].result }}
+          VOLUNTEER_STATUS: ${{ needs['volunteer-service'].result }}
+          GITOPS_STATUS: ${{ needs['update-gitops-manifests'].result }}
+        run: |
+          set -u
+          status_label() {
+            case "$1" in
+              success) printf 'sucesso' ;;
+              failure|cancelled) printf 'falha' ;;
+              skipped|'') printf 'ignorado' ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          status_detail() {
+            case "$1" in
+              success) printf 'Verificações concluídas sem erro.' ;;
+              failure|cancelled) printf 'Consulte os logs do job indicado para localizar a etapa que falhou.' ;;
+              skipped|'') printf 'Job não selecionado ou ignorado por condição/dependência.' ;;
+              *) printf 'Consulte os logs do job indicado.' ;;
+            esac
+          }
+          {
+            echo "## Resumo da CI de aplicações"
+            echo
+            echo "| Job | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| Unit and static validation | %s | %s |\n' \
+              "$(status_label "${UNIT_STATUS}")" "$(status_detail "${UNIT_STATUS}")"
+            printf '| Docker Compose integration | %s | %s |\n' \
+              "$(status_label "${COMPOSE_STATUS}")" "$(status_detail "${COMPOSE_STATUS}")"
+            printf '| Python pytest | %s | %s |\n' \
+              "$(status_label "${PYTEST_STATUS}")" "$(status_detail "${PYTEST_STATUS}")"
+            printf '| Go race tests | %s | %s |\n' \
+              "$(status_label "${GO_TEST_STATUS}")" "$(status_detail "${GO_TEST_STATUS}")"
+            printf '| Shell syntax | %s | %s |\n' \
+              "$(status_label "${SHELL_STATUS}")" "$(status_detail "${SHELL_STATUS}")"
+            printf '| Compose config | %s | %s |\n' \
+              "$(status_label "${COMPOSE_CONFIG_STATUS}")" "$(status_detail "${COMPOSE_CONFIG_STATUS}")"
+            printf '| Kustomize build | %s | %s |\n' \
+              "$(status_label "${KUSTOMIZE_STATUS}")" "$(status_detail "${KUSTOMIZE_STATUS}")"
+            printf '| Local Compose up/build | %s | %s |\n' \
+              "$(status_label "${LOCAL_UP_STATUS}")" "$(status_detail "${LOCAL_UP_STATUS}")"
+            printf '| Local smoke test | %s | %s |\n' \
+              "$(status_label "${LOCAL_SMOKE_STATUS}")" "$(status_detail "${LOCAL_SMOKE_STATUS}")"
+            printf '| Local cleanup | %s | %s |\n' \
+              "$(status_label "${LOCAL_CLEANUP_STATUS}")" "$(status_detail "${LOCAL_CLEANUP_STATUS}")"
+            printf '| Scope Discovery | %s | %s |\n' \
+              "$(status_label "${SCOPE_STATUS}")" "$(status_detail "${SCOPE_STATUS}")"
+            printf '| donation-service | %s | %s |\n' \
+              "$(status_label "${DONATION_STATUS}")" "$(status_detail "${DONATION_STATUS}")"
+            printf '| ngo-service | %s | %s |\n' \
+              "$(status_label "${NGO_STATUS}")" "$(status_detail "${NGO_STATUS}")"
+            printf '| volunteer-service | %s | %s |\n' \
+              "$(status_label "${VOLUNTEER_STATUS}")" "$(status_detail "${VOLUNTEER_STATUS}")"
+            printf '| GitOps manifest update | %s | %s |\n' \
+              "$(status_label "${GITOPS_STATUS}")" "$(status_detail "${GITOPS_STATUS}")"
+            echo
+            echo "Em caso de falha, abra os logs do job marcado como falha; os logs identificam a etapa e o erro original."
+          } >> "${GITHUB_STEP_SUMMARY}"

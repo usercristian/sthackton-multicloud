@@ -21,32 +21,39 @@ jobs:
       SUPPRESS_LABEL_WARNING: "True"
     steps:
       - name: Checkout do código
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Setup Python para OCI CLI
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Instalar OCI CLI
+        id: install-oci-cli
         run: python -m pip install --disable-pip-version-check oci-cli
 
       - name: Setup Terraform
+        id: setup-terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.12.0"
 
       - name: Setup Helm
+        id: setup-helm
         uses: azure/setup-helm@v4
         with:
           version: v3.16.4
 
       - name: Setup kubectl
+        id: setup-kubectl
         uses: azure/setup-kubectl@v4
         with:
           version: v1.36.4
 
       - name: Configurar OCI CLI e credenciais locais
+        id: configure-oci
         env:
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
@@ -140,6 +147,7 @@ jobs:
           chmod +x infra/scripts/oci-secrets-preflight.sh && ./infra/scripts/oci-secrets-preflight.sh
 
       - name: Liberar temporariamente IP do Runner na Security List (TCP/6443)
+        id: security-access
         run: |
           set -euo pipefail
           set +x
@@ -350,10 +358,125 @@ jobs:
           chmod +x infra/scripts/oci-oke-gitops-bootstrap.sh
           ./infra/scripts/oci-oke-gitops-bootstrap.sh
 
+      - name: Sincronizar credenciais AWS e validar tabela DynamoDB
+        id: aws-dynamodb
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          : "${AWS_ACCESS_KEY_ID:?GitHub Secret AWS_ACCESS_KEY_ID não configurado}"
+          : "${AWS_SECRET_ACCESS_KEY:?GitHub Secret AWS_SECRET_ACCESS_KEY não configurado}"
+          if ! command -v aws >/dev/null 2>&1; then
+            echo "ERRO: AWS CLI não está disponível no runner." >&2
+            exit 1
+          fi
+
+          umask 077
+          AWS_CREDENTIALS_FILE=$(mktemp \
+            "${RUNNER_TEMP}/solidarytech-aws-credentials.XXXXXX")
+          trap 'rm -f -- "${AWS_CREDENTIALS_FILE}"; unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN' EXIT
+          {
+            printf 'AWS_ACCESS_KEY_ID=%s\n' "${AWS_ACCESS_KEY_ID}"
+            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "${AWS_SECRET_ACCESS_KEY}"
+            if [[ -n "${AWS_SESSION_TOKEN:-}" ]]; then
+              printf 'AWS_SESSION_TOKEN=%s\n' "${AWS_SESSION_TOKEN}"
+            fi
+          } > "${AWS_CREDENTIALS_FILE}"
+          chmod 600 "${AWS_CREDENTIALS_FILE}"
+
+          kubectl create secret generic solidarytech-aws-credentials \
+            --namespace solidarytech \
+            --from-env-file="${AWS_CREDENTIALS_FILE}" \
+            --dry-run=client \
+            -o yaml | kubectl apply -f - >/dev/null
+          echo "Secret AWS atualizado no namespace solidarytech."
+
+          AWS_REGION=""
+          for attempt in {1..120}; do
+            if AWS_REGION=$(kubectl get configmap solidarytech-config \
+              --namespace solidarytech \
+              -o jsonpath='{.data.AWS_REGION}' 2>/dev/null) &&
+              [[ -n "${AWS_REGION}" ]]; then
+              break
+            fi
+            sleep 5
+          done
+          if [[ -z "${AWS_REGION}" ]]; then
+            echo "ERRO: ConfigMap solidarytech-config/AWS_REGION não ficou disponível." >&2
+            exit 1
+          fi
+          export AWS_REGION AWS_DEFAULT_REGION="${AWS_REGION}"
+
+          TABLE_NAME="solidarytech-volunteers"
+          TABLE_ACTION="validated"
+          if ! TABLE_JSON=$(aws dynamodb describe-table \
+            --table-name "${TABLE_NAME}" \
+            --region "${AWS_REGION}" \
+            --output json 2>/dev/null); then
+            aws dynamodb create-table \
+              --table-name "${TABLE_NAME}" \
+              --attribute-definitions AttributeName=volunteer_id,AttributeType=S \
+              --key-schema AttributeName=volunteer_id,KeyType=HASH \
+              --billing-mode PAY_PER_REQUEST \
+              --region "${AWS_REGION}" \
+              >/dev/null
+            aws dynamodb wait table-exists \
+              --table-name "${TABLE_NAME}" \
+              --region "${AWS_REGION}"
+            TABLE_JSON=$(aws dynamodb describe-table \
+              --table-name "${TABLE_NAME}" \
+              --region "${AWS_REGION}" \
+              --output json)
+            TABLE_ACTION="created"
+          fi
+
+          if ! jq -e '
+            (.Table.KeySchema | length) == 1 and
+            any(.Table.KeySchema[];
+              .AttributeName == "volunteer_id" and .KeyType == "HASH") and
+            any(.Table.AttributeDefinitions[];
+              .AttributeName == "volunteer_id" and .AttributeType == "S")
+          ' <<<"${TABLE_JSON}" >/dev/null; then
+            echo "ERRO: Tabela ${TABLE_NAME} tem schema incompatível; esperado HASH volunteer_id (String)." >&2
+            exit 1
+          fi
+          echo "Tabela DynamoDB ${TABLE_NAME} ${TABLE_ACTION} com schema esperado."
+
+          DEPLOYMENT_FOUND=0
+          for attempt in {1..120}; do
+            if kubectl get deployment volunteer-service \
+              --namespace solidarytech >/dev/null 2>&1; then
+              DEPLOYMENT_FOUND=1
+              break
+            fi
+            sleep 5
+          done
+          if [[ "${DEPLOYMENT_FOUND}" -ne 1 ]]; then
+            echo "ERRO: Deployment volunteer-service não apareceu no namespace solidarytech." >&2
+            exit 1
+          fi
+
+          kubectl rollout restart deployment/volunteer-service \
+            --namespace solidarytech
+          kubectl rollout status deployment/volunteer-service \
+            --namespace solidarytech \
+            --timeout=180s
+          {
+            echo "table_action=${TABLE_ACTION}"
+            echo "aws_region=${AWS_REGION}"
+            echo "result=credentials-and-table-ready"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Gerar sumário do bootstrap
+        id: bootstrap-details
         if: always()
         env:
           BOOTSTRAP_STATUS: ${{ steps.bootstrap.outcome }}
+          AWS_DYNAMODB_STATUS: ${{ steps.aws-dynamodb.outcome }}
+          AWS_TABLE_ACTION: ${{ steps.aws-dynamodb.outputs.table_action }}
           TERRAFORM_STATUS: ${{ steps.terraform-outputs.outcome }}
           VAULT_ID: ${{ steps.vault-preflight.outputs.vault_id }}
         run: |
@@ -408,6 +531,9 @@ jobs:
             echo "|---|---|"
             echo "| Outputs do Terraform | \`${TERRAFORM_STATUS:-não executado}\` |"
             echo "| Bootstrap | \`${BOOTSTRAP_STATUS:-não executado}\` |"
+            printf '| Credenciais AWS e tabela DynamoDB | `%s`; tabela: `%s` |\n' \
+              "${AWS_DYNAMODB_STATUS:-não executado}" \
+              "${AWS_TABLE_ACTION:-não validada}"
             echo "| Cluster OKE | \`${CLUSTER_STATUS}\` |"
             echo "| Load Balancer Traefik | \`${TRAEFIK_ENDPOINTS}\` |"
             echo "| Application ArgoCD | \`${ARGOCD_APPLICATION}\` |"
@@ -454,6 +580,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Revogar acesso temporario do Runner na Security List (TCP/6443)
+        id: revoke-access
         if: always()
         run: |
           set -euo pipefail
@@ -526,3 +653,78 @@ jobs:
             echo "ERRO: Não foi possível confirmar a revogação do acesso temporário após três tentativas." >&2
             exit 1
           fi
+
+      - name: Publicar status final do bootstrap
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHECKOUT_STATUS: ${{ steps.checkout.outcome }}
+          PYTHON_STATUS: ${{ steps.setup-python.outcome }}
+          OCI_CLI_STATUS: ${{ steps.install-oci-cli.outcome }}
+          TERRAFORM_SETUP_STATUS: ${{ steps.setup-terraform.outcome }}
+          HELM_SETUP_STATUS: ${{ steps.setup-helm.outcome }}
+          KUBECTL_SETUP_STATUS: ${{ steps.setup-kubectl.outcome }}
+          CREDENTIALS_STATUS: ${{ steps.configure-oci.outcome }}
+          TERRAFORM_OUTPUTS_STATUS: ${{ steps.terraform-outputs.outcome }}
+          VAULT_STATUS: ${{ steps.vault-preflight.outcome }}
+          SECURITY_STATUS: ${{ steps.security-access.outcome }}
+          BOOTSTRAP_STATUS: ${{ steps.bootstrap.outcome }}
+          AWS_DYNAMODB_STATUS: ${{ steps.aws-dynamodb.outcome }}
+          DETAILS_STATUS: ${{ steps.bootstrap-details.outcome }}
+          CLEANUP_STATUS: ${{ steps.revoke-access.outcome }}
+        run: |
+          set -u
+          status_label() {
+            case "$1" in
+              success) printf 'sucesso' ;;
+              failure|cancelled) printf 'falha' ;;
+              skipped|'') printf 'ignorado' ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          status_detail() {
+            case "$1" in
+              success) printf 'Concluído sem erro.' ;;
+              failure|cancelled) printf 'Consulte os logs desta etapa para localizar a causa.' ;;
+              skipped|'') printf 'Não executada devido a falha anterior ou condição.' ;;
+              *) printf 'Consulte os logs desta etapa.' ;;
+            esac
+          }
+          {
+            echo "## Status final do bootstrap GitOps"
+            echo
+            echo "| Job/etapa | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| Job bootstrap-gitops | %s | %s |\n' \
+              "$(status_label "${JOB_STATUS}")" "$(status_detail "${JOB_STATUS}")"
+            printf '| Checkout | %s | %s |\n' \
+              "$(status_label "${CHECKOUT_STATUS}")" "$(status_detail "${CHECKOUT_STATUS}")"
+            printf '| Setup Python | %s | %s |\n' \
+              "$(status_label "${PYTHON_STATUS}")" "$(status_detail "${PYTHON_STATUS}")"
+            printf '| OCI CLI | %s | %s |\n' \
+              "$(status_label "${OCI_CLI_STATUS}")" "$(status_detail "${OCI_CLI_STATUS}")"
+            printf '| Setup Terraform | %s | %s |\n' \
+              "$(status_label "${TERRAFORM_SETUP_STATUS}")" "$(status_detail "${TERRAFORM_SETUP_STATUS}")"
+            printf '| Setup Helm | %s | %s |\n' \
+              "$(status_label "${HELM_SETUP_STATUS}")" "$(status_detail "${HELM_SETUP_STATUS}")"
+            printf '| Setup kubectl | %s | %s |\n' \
+              "$(status_label "${KUBECTL_SETUP_STATUS}")" "$(status_detail "${KUBECTL_SETUP_STATUS}")"
+            printf '| Credenciais OCI | %s | %s |\n' \
+              "$(status_label "${CREDENTIALS_STATUS}")" "$(status_detail "${CREDENTIALS_STATUS}")"
+            printf '| Outputs Terraform | %s | %s |\n' \
+              "$(status_label "${TERRAFORM_OUTPUTS_STATUS}")" "$(status_detail "${TERRAFORM_OUTPUTS_STATUS}")"
+            printf '| Preflight OCI Vault | %s | %s |\n' \
+              "$(status_label "${VAULT_STATUS}")" "$(status_detail "${VAULT_STATUS}")"
+            printf '| Acesso TCP/6443 | %s | %s |\n' \
+              "$(status_label "${SECURITY_STATUS}")" "$(status_detail "${SECURITY_STATUS}")"
+            printf '| Bootstrap ArgoCD/Traefik | %s | %s |\n' \
+              "$(status_label "${BOOTSTRAP_STATUS}")" "$(status_detail "${BOOTSTRAP_STATUS}")"
+            printf '| Credenciais AWS e tabela DynamoDB | %s | %s |\n' \
+              "$(status_label "${AWS_DYNAMODB_STATUS}")" "$(status_detail "${AWS_DYNAMODB_STATUS}")"
+            printf '| Detalhes operacionais | %s | %s |\n' \
+              "$(status_label "${DETAILS_STATUS}")" "$(status_detail "${DETAILS_STATUS}")"
+            printf '| Revogação e limpeza | %s | %s |\n' \
+              "$(status_label "${CLEANUP_STATUS}")" "$(status_detail "${CLEANUP_STATUS}")"
+            echo
+            echo "Para falhas, consulte o log da etapa marcada como falha; senhas e chaves não são incluídas neste resumo."
+          } >> "${GITHUB_STEP_SUMMARY}"

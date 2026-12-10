@@ -41,6 +41,7 @@ jobs:
       SUPPRESS_LABEL_WARNING: "True"
     steps:
       - name: Checkout do código
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Identificar e validar microsserviço e incidente
@@ -145,11 +146,13 @@ jobs:
           PY
 
       - name: Preparar Python
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Preparar OCI CLI e ferramentas locais
+        id: prepare-oci
         env:
           OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
         run: |
@@ -189,11 +192,13 @@ jobs:
           unset OCI_CLI_KEY_CONTENT
 
       - name: Instalar Terraform e kubectl
+        id: setup-terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.12.0"
 
       - name: Instalar kubectl
+        id: setup-kubectl
         uses: azure/setup-kubectl@v4
         with:
           version: v1.36.4
@@ -370,6 +375,7 @@ jobs:
           echo "Regra temporária TCP/6443 configurada para ${RUNNER_CIDR}."
 
       - name: Gerar kubeconfig do OKE
+        id: kubeconfig
         env:
           OKE_CLUSTER_ID: ${{ steps.cluster.outputs.oke_cluster_id }}
         run: |
@@ -425,6 +431,7 @@ jobs:
           echo "zero_replicas_recovery=${ZERO_REPLICAS_RECOVERY}" >> "${GITHUB_OUTPUT}"
 
       - name: Reiniciar Deployment e aguardar rollout
+        id: rollout
         env:
           SERVICE: ${{ steps.incident.outputs.service }}
           DESIRED_REPLICAS: ${{ steps.before.outputs.desired_replicas }}
@@ -631,18 +638,74 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
+          CHECKOUT_STATUS: ${{ steps.checkout.outcome }}
+          INCIDENT_STATUS: ${{ steps.incident.outcome }}
+          PYTHON_STATUS: ${{ steps.setup-python.outcome }}
+          OCI_SETUP_STATUS: ${{ steps.prepare-oci.outcome }}
+          TERRAFORM_SETUP_STATUS: ${{ steps.setup-terraform.outcome }}
+          KUBECTL_SETUP_STATUS: ${{ steps.setup-kubectl.outcome }}
+          CLUSTER_STATUS: ${{ steps.cluster.outcome }}
+          SECURITY_STATUS: ${{ steps.security-access.outcome }}
+          KUBECONFIG_STATUS: ${{ steps.kubeconfig.outcome }}
+          DEPLOYMENT_CHECK_STATUS: ${{ steps.before.outcome }}
+          ROLLOUT_STATUS: ${{ steps.rollout.outcome }}
+          RECOVERY_STATUS: ${{ steps.recovery.outcome }}
+          REVOKE_STATUS: ${{ steps.revoke-security-access.outcome }}
           SERVICE: ${{ steps.incident.outputs.service }}
           RECOVERY_SECONDS: ${{ steps.recovery.outputs.recovery_seconds }}
           SECURITY_ACCESS_STATUS: ${{ steps.revoke-security-access.outputs.security_access }}
         run: |
           set -u
+          status_label() {
+            case "$1" in
+              success) printf 'sucesso' ;;
+              failure|cancelled) printf 'falha' ;;
+              skipped|'') printf 'ignorado' ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          status_detail() {
+            case "$1" in
+              success) printf 'Concluído sem erro.' ;;
+              failure|cancelled) printf 'Consulte os logs desta etapa para localizar a causa.' ;;
+              skipped|'') printf 'Não executada devido a falha anterior ou condição.' ;;
+              *) printf 'Consulte os logs desta etapa.' ;;
+            esac
+          }
           {
-            echo "## Resultado da execução"
+            echo "## Resultado final do self-healing"
             echo
-            echo "| Item | Resultado |"
-            echo "|---|---|"
-            echo "| Job | \`${JOB_STATUS}\` |"
-            echo "| Serviço | \`${SERVICE:-não validado}\` |"
-            echo "| MTTR | \`${RECOVERY_SECONDS:-não concluído}\` |"
-            echo "| TCP/6443 | \`${SECURITY_ACCESS_STATUS:-não confirmado}\` |"
+            echo "| Job/etapa | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| Job recover-microservice | %s | %s |\n' \
+              "$(status_label "${JOB_STATUS}")" "$(status_detail "${JOB_STATUS}")"
+            printf '| Checkout | %s | %s |\n' \
+              "$(status_label "${CHECKOUT_STATUS}")" "$(status_detail "${CHECKOUT_STATUS}")"
+            printf '| Validar incidente | %s | %s |\n' \
+              "$(status_label "${INCIDENT_STATUS}")" "$(status_detail "${INCIDENT_STATUS}")"
+            printf '| Setup Python | %s | %s |\n' \
+              "$(status_label "${PYTHON_STATUS}")" "$(status_detail "${PYTHON_STATUS}")"
+            printf '| Preparar OCI CLI | %s | %s |\n' \
+              "$(status_label "${OCI_SETUP_STATUS}")" "$(status_detail "${OCI_SETUP_STATUS}")"
+            printf '| Setup Terraform | %s | %s |\n' \
+              "$(status_label "${TERRAFORM_SETUP_STATUS}")" "$(status_detail "${TERRAFORM_SETUP_STATUS}")"
+            printf '| Setup kubectl | %s | %s |\n' \
+              "$(status_label "${KUBECTL_SETUP_STATUS}")" "$(status_detail "${KUBECTL_SETUP_STATUS}")"
+            printf '| Ler cluster OKE | %s | %s |\n' \
+              "$(status_label "${CLUSTER_STATUS}")" "$(status_detail "${CLUSTER_STATUS}")"
+            printf '| Acesso TCP/6443 | %s | %s |\n' \
+              "$(status_label "${SECURITY_STATUS}")" "$(status_detail "${SECURITY_STATUS}")"
+            printf '| Kubeconfig e conectividade | %s | %s |\n' \
+              "$(status_label "${KUBECONFIG_STATUS}")" "$(status_detail "${KUBECONFIG_STATUS}")"
+            printf '| Validar réplicas anteriores | %s | %s |\n' \
+              "$(status_label "${DEPLOYMENT_CHECK_STATUS}")" "$(status_detail "${DEPLOYMENT_CHECK_STATUS}")"
+            printf '| Rollout | %s | %s |\n' \
+              "$(status_label "${ROLLOUT_STATUS}")" "$(status_detail "${ROLLOUT_STATUS}")"
+            printf '| Health e réplicas recuperadas | %s | %s |\n' \
+              "$(status_label "${RECOVERY_STATUS}")" "$(status_detail "${RECOVERY_STATUS}")"
+            printf '| Revogar acesso e limpar credenciais | %s | %s |\n' \
+              "$(status_label "${REVOKE_STATUS}")" "$(status_detail "${REVOKE_STATUS}")"
+            echo "| Serviço | \`${SERVICE:-não validado}\` | Deployment selecionado |"
+            echo "| MTTR | \`${RECOVERY_SECONDS:-não concluído}\` | Tempo de recuperação |"
+            echo "| TCP/6443 | \`${SECURITY_ACCESS_STATUS:-não confirmado}\` | Estado da regra de acesso |"
           } >> "${GITHUB_STEP_SUMMARY}"

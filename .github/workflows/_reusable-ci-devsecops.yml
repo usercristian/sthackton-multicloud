@@ -39,6 +39,9 @@ jobs:
   lint:
     name: "2. Linter"
     runs-on: ubuntu-latest
+    outputs:
+      go_linter: ${{ steps.go_linter.outcome }}
+      python_linter: ${{ steps.python_linter.outcome }}
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -50,6 +53,7 @@ jobs:
           go-version-file: ${{ inputs.service_path }}/go.mod
 
       - name: Linter Go (go vet + golangci-lint)
+        id: go_linter
         if: inputs.language == 'go'
         working-directory: ${{ inputs.service_path }}
         run: |
@@ -64,6 +68,7 @@ jobs:
           python-version: "3.11"
 
       - name: Linter Python (flake8)
+        id: python_linter
         if: inputs.language == 'python'
         working-directory: ${{ inputs.service_path }}
         run: |
@@ -76,6 +81,10 @@ jobs:
   security-sast-sca:
     name: "3. SAST & SCA"
     runs-on: ubuntu-latest
+    outputs:
+      gosec: ${{ steps.gosec.outcome }}
+      bandit: ${{ steps.bandit.outcome }}
+      trivy_fs: ${{ steps.trivy_fs.outcome }}
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -87,6 +96,7 @@ jobs:
           go-version-file: ${{ inputs.service_path }}/go.mod
 
       - name: SAST Go (gosec)
+        id: gosec
         if: inputs.language == 'go'
         working-directory: ${{ inputs.service_path }}
         run: |
@@ -100,6 +110,7 @@ jobs:
           python-version: "3.11"
 
       - name: SAST Python (bandit)
+        id: bandit
         if: inputs.language == 'python'
         working-directory: ${{ inputs.service_path }}
         run: |
@@ -111,6 +122,7 @@ jobs:
           curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
 
       - name: SCA & Secret Scan (Trivy FS — Bloqueia em CRITICAL)
+        id: trivy_fs
         run: |
           trivy fs --scanners vuln,secret --severity CRITICAL --exit-code 1 ${{ inputs.service_path }}
 
@@ -121,6 +133,12 @@ jobs:
     name: "4. Docker Build & Scan"
     needs: [lint, security-sast-sca]
     runs-on: ubuntu-latest
+    outputs:
+      scan_build: ${{ steps.scan_build.outcome }}
+      image_scan: ${{ steps.image_scan.outcome }}
+      ocir_auth: ${{ steps.ocir_auth.outcome }}
+      multiarch_publish: ${{ steps.publish_multiarch.outcome }}
+      credential_cleanup: ${{ steps.credentials_cleanup.outcome }}
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -134,6 +152,7 @@ jobs:
           DOCKER_CONFIG: ${{ runner.temp }}/solidarytech-docker
 
       - name: Build da imagem Docker para scan (linux/arm64)
+        id: scan_build
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.service_path }}
@@ -142,14 +161,15 @@ jobs:
           push: false
           load: true
           tags: solidarytech/${{ inputs.service_name }}:${{ github.sha }}
-          cache-from: type=gha,scope=${{ inputs.service_name }}-scan
-          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}-scan
+          cache-from: type=gha,scope=${{ inputs.service_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
 
       - name: Instalar Trivy CLI
         run: |
           curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
 
       - name: Container Scan (Trivy Image — Bloqueia em CRITICAL)
+        id: image_scan
         run: |
           trivy image --severity CRITICAL --exit-code 1 solidarytech/${{ inputs.service_name }}:${{ github.sha }}
 
@@ -236,6 +256,7 @@ jobs:
           unset OCIR_TOKEN OCIR_SECRET_CONTENT_BASE64 OCI_CLI_KEY_CONTENT
 
       - name: Construir e publicar imagem multi-arch no OCIR
+        id: publish_multiarch
         if: inputs.push_image
         uses: docker/build-push-action@v6
         env:
@@ -252,9 +273,89 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
 
       - name: Limpar credenciais temporárias OCI e Docker
+        id: credentials_cleanup
         if: always() && inputs.push_image
         run: |
           rm -f \
             "${RUNNER_TEMP}/solidarytech-oci/config" \
             "${RUNNER_TEMP}/solidarytech-oci/oci_api_key.pem" \
             "${RUNNER_TEMP}/solidarytech-docker/config.json"
+
+  execution-summary:
+    name: Resumo consolidado DevSecOps
+    if: always()
+    needs:
+      - lint
+      - security-sast-sca
+      - docker-build-and-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar status de jobs e detalhes
+        if: always()
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          LINT_STATUS: ${{ needs.lint.result }}
+          SECURITY_STATUS: ${{ needs['security-sast-sca'].result }}
+          BUILD_STATUS: ${{ needs['docker-build-and-scan'].result }}
+          GO_LINTER_STATUS: ${{ needs.lint.outputs.go_linter }}
+          PYTHON_LINTER_STATUS: ${{ needs.lint.outputs.python_linter }}
+          GOSEC_STATUS: ${{ needs['security-sast-sca'].outputs.gosec }}
+          BANDIT_STATUS: ${{ needs['security-sast-sca'].outputs.bandit }}
+          TRIVY_FS_STATUS: ${{ needs['security-sast-sca'].outputs.trivy_fs }}
+          SCAN_BUILD_STATUS: ${{ needs['docker-build-and-scan'].outputs.scan_build }}
+          IMAGE_SCAN_STATUS: ${{ needs['docker-build-and-scan'].outputs.image_scan }}
+          OCIR_AUTH_STATUS: ${{ needs['docker-build-and-scan'].outputs.ocir_auth }}
+          PUBLISH_STATUS: ${{ needs['docker-build-and-scan'].outputs.multiarch_publish }}
+          CLEANUP_STATUS: ${{ needs['docker-build-and-scan'].outputs.credential_cleanup }}
+        run: |
+          set -u
+          status_label() {
+            case "$1" in
+              success) printf 'sucesso' ;;
+              failure|cancelled) printf 'falha' ;;
+              skipped|'') printf 'ignorado' ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          status_detail() {
+            case "$1" in
+              success) printf 'Job concluído sem erro.' ;;
+              failure|cancelled) printf 'Consulte os logs deste job para identificar o step com erro.' ;;
+              skipped|'') printf 'Job ignorado devido a condição ou dependência.' ;;
+              *) printf 'Consulte os logs deste job.' ;;
+            esac
+          }
+          {
+            echo "## Resumo DevSecOps — ${SERVICE_NAME}"
+            echo
+            echo "| Job | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| Lint | %s | %s |\n' \
+              "$(status_label "${LINT_STATUS}")" "$(status_detail "${LINT_STATUS}")"
+            printf '| Go linter | %s | %s |\n' \
+              "$(status_label "${GO_LINTER_STATUS}")" "$(status_detail "${GO_LINTER_STATUS}")"
+            printf '| Python linter | %s | %s |\n' \
+              "$(status_label "${PYTHON_LINTER_STATUS}")" "$(status_detail "${PYTHON_LINTER_STATUS}")"
+            printf '| SAST, SCA e secret scan | %s | %s |\n' \
+              "$(status_label "${SECURITY_STATUS}")" "$(status_detail "${SECURITY_STATUS}")"
+            printf '| gosec | %s | %s |\n' \
+              "$(status_label "${GOSEC_STATUS}")" "$(status_detail "${GOSEC_STATUS}")"
+            printf '| Bandit | %s | %s |\n' \
+              "$(status_label "${BANDIT_STATUS}")" "$(status_detail "${BANDIT_STATUS}")"
+            printf '| Trivy filesystem | %s | %s |\n' \
+              "$(status_label "${TRIVY_FS_STATUS}")" "$(status_detail "${TRIVY_FS_STATUS}")"
+            printf '| Build, scan de imagem e publicação | %s | %s |\n' \
+              "$(status_label "${BUILD_STATUS}")" "$(status_detail "${BUILD_STATUS}")"
+            printf '| Build ARM64 para scan | %s | %s |\n' \
+              "$(status_label "${SCAN_BUILD_STATUS}")" "$(status_detail "${SCAN_BUILD_STATUS}")"
+            printf '| Trivy image | %s | %s |\n' \
+              "$(status_label "${IMAGE_SCAN_STATUS}")" "$(status_detail "${IMAGE_SCAN_STATUS}")"
+            printf '| Autenticação OCIR | %s | %s |\n' \
+              "$(status_label "${OCIR_AUTH_STATUS}")" "$(status_detail "${OCIR_AUTH_STATUS}")"
+            printf '| Publicação multi-arch | %s | %s |\n' \
+              "$(status_label "${PUBLISH_STATUS}")" "$(status_detail "${PUBLISH_STATUS}")"
+            printf '| Limpeza de credenciais | %s | %s |\n' \
+              "$(status_label "${CLEANUP_STATUS}")" "$(status_detail "${CLEANUP_STATUS}")"
+            echo
+            echo "Em caso de falha, consulte os logs do job indicado; o step correspondente contém o erro detalhado."
+          } >> "${GITHUB_STEP_SUMMARY}"

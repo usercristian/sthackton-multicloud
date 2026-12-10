@@ -26,6 +26,10 @@ Na raiz do repositório:
 ./scripts/dev-local.sh down
 ```
 
+`up` constrói as imagens uma vez com `--quiet-pull` e o cache local do Buildx/BuildKit.
+`smoke-test` verifica serviços já iniciados e não dispara outro build; execute
+`up` antes dele.
+
 O script copia `.env.example` para `.env` na primeira execução, sem substituir
 um `.env` existente. Os valores de exemplo são descartáveis e destinados
 somente ao ambiente local. O `.env` é ignorado pelo Git.

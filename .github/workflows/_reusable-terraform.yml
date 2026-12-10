@@ -69,6 +69,7 @@ jobs:
 
     steps:
       - name: Checkout do código
+        id: checkout
         uses: actions/checkout@v4
 
       - name: Instalar OCI CLI
@@ -168,6 +169,7 @@ jobs:
           echo "secret_id=$(jq -r '.[0].id' <<<"${MATCHING_SECRETS}")" >>"${GITHUB_OUTPUT}"
 
       - name: Setup Terraform (1.12.0+ para backend nativo OCI)
+        id: setup-terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.12.0"
@@ -350,12 +352,14 @@ jobs:
           fi
 
       - name: Setup Helm para remoção do Ingress
+        id: setup-helm
         if: inputs.action == 'destroy' && github.event_name != 'pull_request'
         uses: azure/setup-helm@v4
         with:
           version: v3.16.4
 
       - name: Remover Load Balancer do Ingress antes do destroy
+        id: remove-ingress
         if: inputs.action == 'destroy' && github.event_name != 'pull_request'
         working-directory: ${{ inputs.working_directory }}
         run: |
@@ -675,6 +679,7 @@ jobs:
           terraform destroy -input=false -auto-approve
 
       - name: Gerar Sumário de Execução
+        id: execution-details
         if: always()
         run: |
           {
@@ -704,5 +709,78 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Limpar chave privada temporária do runner
+        id: credentials-cleanup
         if: always()
         run: rm -f ~/.oci/oci_api_key.pem ~/.kube/config /tmp/tf_outputs.md /tmp/tf_apply.log /tmp/tf_apply_attempts.md
+
+      - name: Publicar status final do workflow Terraform
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHECKOUT_STATUS: ${{ steps.checkout.outcome }}
+          CLI_STATUS: ${{ steps.cli.outcome }}
+          STATE_PREFLIGHT_STATUS: ${{ steps.preflight.outcome || steps.preflight_pr.outcome }}
+          VAULT_PREFLIGHT_STATUS: ${{ steps.secrets_preflight.outcome || steps.secrets_preflight_pr.outcome }}
+          TERRAFORM_SETUP_STATUS: ${{ steps.setup-terraform.outcome }}
+          INIT_STATUS: ${{ steps.init.outcome }}
+          PLAN_STATUS: ${{ steps.plan.outcome }}
+          APPLY_STATUS: ${{ steps.apply.outcome }}
+          HELM_SETUP_STATUS: ${{ steps.setup-helm.outcome }}
+          INGRESS_STATUS: ${{ steps.remove-ingress.outcome }}
+          DESTROY_STATUS: ${{ steps.destroy.outcome }}
+          DETAILS_STATUS: ${{ steps.execution-details.outcome }}
+          CLEANUP_STATUS: ${{ steps.credentials-cleanup.outcome }}
+        run: |
+          set -u
+          status_label() {
+            case "$1" in
+              success) printf 'sucesso' ;;
+              failure|cancelled) printf 'falha' ;;
+              skipped|'') printf 'ignorado' ;;
+              *) printf '%s' "$1" ;;
+            esac
+          }
+          status_detail() {
+            case "$1" in
+              success) printf 'Concluído sem erro.' ;;
+              failure|cancelled) printf 'Consulte os logs desta etapa para localizar a causa.' ;;
+              skipped|'') printf 'Não executada devido à ação selecionada ou falha anterior.' ;;
+              *) printf 'Consulte os logs desta etapa.' ;;
+            esac
+          }
+          {
+            echo "## Status final do ciclo Terraform"
+            echo
+            echo "| Job/etapa | Status | Resultado / detalhes |"
+            echo "|---|---|---|"
+            printf '| Job terraform-lifecycle | %s | %s |\n' \
+              "$(status_label "${JOB_STATUS}")" "$(status_detail "${JOB_STATUS}")"
+            printf '| Checkout | %s | %s |\n' \
+              "$(status_label "${CHECKOUT_STATUS}")" "$(status_detail "${CHECKOUT_STATUS}")"
+            printf '| Instalar OCI CLI | %s | %s |\n' \
+              "$(status_label "${CLI_STATUS}")" "$(status_detail "${CLI_STATUS}")"
+            printf '| Preflight do backend | %s | %s |\n' \
+              "$(status_label "${STATE_PREFLIGHT_STATUS}")" "$(status_detail "${STATE_PREFLIGHT_STATUS}")"
+            printf '| Preflight de secrets | %s | %s |\n' \
+              "$(status_label "${VAULT_PREFLIGHT_STATUS}")" "$(status_detail "${VAULT_PREFLIGHT_STATUS}")"
+            printf '| Setup Terraform | %s | %s |\n' \
+              "$(status_label "${TERRAFORM_SETUP_STATUS}")" "$(status_detail "${TERRAFORM_SETUP_STATUS}")"
+            printf '| Init | %s | %s |\n' \
+              "$(status_label "${INIT_STATUS}")" "$(status_detail "${INIT_STATUS}")"
+            printf '| Validate/plan | %s | %s |\n' \
+              "$(status_label "${PLAN_STATUS}")" "$(status_detail "${PLAN_STATUS}")"
+            printf '| Apply | %s | %s |\n' \
+              "$(status_label "${APPLY_STATUS}")" "$(status_detail "${APPLY_STATUS}")"
+            printf '| Setup Helm | %s | %s |\n' \
+              "$(status_label "${HELM_SETUP_STATUS}")" "$(status_detail "${HELM_SETUP_STATUS}")"
+            printf '| Remoção prévia do Ingress | %s | %s |\n' \
+              "$(status_label "${INGRESS_STATUS}")" "$(status_detail "${INGRESS_STATUS}")"
+            printf '| Destroy | %s | %s |\n' \
+              "$(status_label "${DESTROY_STATUS}")" "$(status_detail "${DESTROY_STATUS}")"
+            printf '| Sumário detalhado | %s | %s |\n' \
+              "$(status_label "${DETAILS_STATUS}")" "$(status_detail "${DETAILS_STATUS}")"
+            printf '| Limpeza de credenciais | %s | %s |\n' \
+              "$(status_label "${CLEANUP_STATUS}")" "$(status_detail "${CLEANUP_STATUS}")"
+            echo
+            echo "Em caso de falha, consulte os logs da etapa marcada como falha; não inclua credenciais ou valores secretos nos detalhes."
+          } >> "${GITHUB_STEP_SUMMARY}"

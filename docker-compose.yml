@@ -30,10 +30,9 @@ services:
       - "127.0.0.1:${DYNAMODB_HOST_PORT:-8000}:8000"
     volumes:
       - dynamodb_data:/home/dynamodblocal/data
+      - ./infra/local/dynamodb/DynamoDbHealthcheck.java:/opt/DynamoDbHealthcheck.java:ro
     healthcheck:
-      test:
-        - CMD-SHELL
-        - wget -S -O /dev/null http://127.0.0.1:8000/ 2>&1 | grep -q 'HTTP/'
+      test: ["CMD", "java", "/opt/DynamoDbHealthcheck.java"]
       interval: 5s
       timeout: 3s
       retries: 20

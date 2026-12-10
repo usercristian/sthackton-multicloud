@@ -5,9 +5,23 @@ set -eu
 : "${AWS_REGION:=us-east-1}"
 : "${AWS_DYNAMODB_TABLE:=solidarytech-volunteers}"
 
+attempt=1
+while ! aws dynamodb list-tables \
+  --endpoint-url "$AWS_ENDPOINT_URL" \
+  --region "$AWS_REGION" \
+  >/dev/null 2>&1; do
+  if [ "$attempt" -ge 30 ]; then
+    echo "DynamoDB Local did not become ready after 60 seconds." >&2
+    exit 1
+  fi
+  sleep 2
+  attempt=$((attempt + 1))
+done
+
 if aws dynamodb describe-table \
   --table-name "$AWS_DYNAMODB_TABLE" \
   --endpoint-url "$AWS_ENDPOINT_URL" \
+  --region "$AWS_REGION" \
   >/dev/null 2>&1; then
   echo "DynamoDB table already exists: $AWS_DYNAMODB_TABLE"
   exit 0
@@ -23,4 +37,5 @@ aws dynamodb create-table \
 
 aws dynamodb wait table-exists \
   --table-name "$AWS_DYNAMODB_TABLE" \
-  --endpoint-url "$AWS_ENDPOINT_URL"
+  --endpoint-url "$AWS_ENDPOINT_URL" \
+  --region "$AWS_REGION"
