@@ -25,17 +25,18 @@ variable "kubernetes_version" {
 }
 
 variable "node_shape" {
-  description = "Shape dos Worker Nodes (A1 ARM64 Always Free ou E3/E4 x86 homologados)"
+  description = "Shape dos Worker Nodes (A1/A2 ARM64 ou E3/E4 x86)"
   type        = string
   default     = "VM.Standard.A1.Flex"
 
   validation {
     condition = contains([
       "VM.Standard.A1.Flex",
+      "VM.Standard.A2.Flex",
       "VM.Standard.E3.Flex",
       "VM.Standard.E4.Flex",
     ], var.node_shape)
-    error_message = "node_shape deve ser VM.Standard.A1.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+    error_message = "node_shape deve ser VM.Standard.A1.Flex, VM.Standard.A2.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
   }
 }
 

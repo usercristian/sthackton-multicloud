@@ -13,17 +13,32 @@ locals {
   worker_shape      = var.enable_x86_fallback ? var.fallback_worker_shape : var.node_shape
   worker_ocpus      = var.enable_x86_fallback ? var.fallback_worker_ocpus : var.node_ocpus
   worker_memory_gb  = var.enable_x86_fallback ? var.fallback_worker_memory_gb : var.node_memory_in_gbs
-  worker_arch       = startswith(local.worker_shape, "VM.Standard.A1.") ? "aarch64" : "x86_64"
-  capacity_mode     = local.worker_arch == "aarch64" ? "primary-arm64-free" : "fallback-x86-ondemand"
+  worker_arch = contains([
+    "VM.Standard.A1.Flex",
+    "VM.Standard.A2.Flex",
+  ], local.worker_shape) ? "aarch64" : "x86_64"
+  capacity_mode = local.worker_shape == "VM.Standard.A1.Flex" ? "primary-arm64-free" : (
+    local.worker_arch == "aarch64" ? "primary-arm64-ondemand" : "fallback-x86-ondemand"
+  )
 
-  # A1 usa o sufixo aarch64; imagens x86 do OKE não incluem esse segmento.
-  worker_images = [
-    for s in data.oci_containerengine_node_pool_option.oke_options.sources : s.image_id
-    if length(regexall("Oracle-Linux-8\\.10-.*-OKE-${local.k8s_clean_version}-", s.source_name)) > 0 &&
+  worker_image_sources = [
+    for s in data.oci_containerengine_node_pool_option.oke_options.sources : s
+    if s.source_type == "IMAGE" &&
+    can(regex("-OKE-${replace(local.k8s_clean_version, ".", "\\.")}-", s.source_name)) &&
+    can(regex("Oracle-Linux-8", s.source_name)) &&
+    !can(regex("GPU", s.source_name)) &&
     (local.worker_arch == "aarch64"
-      ? length(regexall("Oracle-Linux-8\\.10-aarch64-", s.source_name)) > 0
-    : length(regexall("Oracle-Linux-8\\.10-aarch64-", s.source_name)) == 0)
+      ? can(regex("aarch64", s.source_name))
+    : !can(regex("aarch64", s.source_name)))
   ]
+  worker_image_names = reverse(sort([
+    for s in local.worker_image_sources : s.source_name
+  ]))
+  worker_images = [
+    for source_name in local.worker_image_names :
+    one([for s in local.worker_image_sources : s.image_id if s.source_name == source_name])
+  ]
+  worker_image_source_name = local.worker_image_names[0]
 
   worker_tags = merge(var.tags, {
     CapacityMode = local.capacity_mode
@@ -51,7 +66,7 @@ resource "oci_containerengine_node_pool" "arm64_pool" {
   lifecycle {
     precondition {
       condition     = length(local.worker_images) > 0
-      error_message = "Não há imagem OKE Oracle Linux 8.10 ${local.worker_arch} para Kubernetes ${local.k8s_clean_version}."
+      error_message = "Não há imagem OKE Oracle Linux 8 ${local.worker_arch} para Kubernetes ${local.k8s_clean_version}."
     }
   }
 

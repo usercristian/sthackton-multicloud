@@ -42,10 +42,11 @@ variable "oke_node_shape" {
   validation {
     condition = contains([
       "VM.Standard.A1.Flex",
+      "VM.Standard.A2.Flex",
       "VM.Standard.E3.Flex",
       "VM.Standard.E4.Flex",
     ], var.oke_node_shape)
-    error_message = "oke_node_shape deve ser VM.Standard.A1.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+    error_message = "oke_node_shape deve ser VM.Standard.A1.Flex, VM.Standard.A2.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
   }
 }
 

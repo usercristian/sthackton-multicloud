@@ -28,6 +28,16 @@ output "oke_cluster_endpoint" {
   value       = module.oke.cluster_endpoint
 }
 
+output "oke_node_shape" {
+  description = "Shape usado pelos Worker Nodes do OKE"
+  value       = module.oke.node_shape
+}
+
+output "oke_node_image_source_name" {
+  description = "Nome da imagem OKE selecionada para os Worker Nodes"
+  value       = module.oke.node_image_source_name
+}
+
 output "ocir_repositories" {
   description = "Nomes dos repositórios OCIR usados pelos microsserviços"
   value       = module.oke.ocir_repositories

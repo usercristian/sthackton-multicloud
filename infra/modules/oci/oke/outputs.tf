@@ -13,6 +13,16 @@ output "node_pool_id" {
   value       = oci_containerengine_node_pool.arm64_pool.id
 }
 
+output "node_shape" {
+  description = "Shape usado pelos Worker Nodes do OKE"
+  value       = local.worker_shape
+}
+
+output "node_image_source_name" {
+  description = "Nome da imagem OKE selecionada para os Worker Nodes"
+  value       = local.worker_image_source_name
+}
+
 output "ocir_repositories" {
   description = "Nomes dos repositórios OCIR mantidos fora do Terraform State"
   value = {
