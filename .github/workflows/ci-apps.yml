@@ -37,7 +37,7 @@ jobs:
 
       - name: Filtrar caminhos modificados
         id: filter
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' && github.run_attempt == 1
         uses: dorny/paths-filter@v3
         with:
           filters: |
@@ -53,7 +53,7 @@ jobs:
       - name: Avaliar flags de execução por serviço
         id: eval
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ steps.filter.outputs.workflows }}" == "true" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 || "${{ steps.filter.outputs.workflows }}" == "true" ]]; then
             echo "donation=true" >> "$GITHUB_OUTPUT"
             echo "ngo=true" >> "$GITHUB_OUTPUT"
             echo "volunteer=true" >> "$GITHUB_OUTPUT"

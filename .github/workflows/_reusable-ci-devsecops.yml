@@ -180,8 +180,8 @@ jobs:
           push: false
           load: true
           tags: solidarytech/${{ inputs.service_name }}:${{ github.sha }}
-          cache-from: type=gha,scope=${{ inputs.service_name }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
+          cache-from: type=gha,scope=${{ inputs.service_name }}-scan
+          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}-scan
 
       - name: Instalar Trivy CLI
         run: |
@@ -202,7 +202,8 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check oci-cli
 
-      - name: Publicar imagem multi-arch no OCIR
+      - name: Autenticar no OCIR
+        id: ocir_auth
         if: inputs.push_image
         env:
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
@@ -211,8 +212,6 @@ jobs:
           OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
           OCI_CLI_REGION: sa-saopaulo-1
-          SERVICE_NAME: ${{ inputs.service_name }}
-          SERVICE_PATH: ${{ inputs.service_path }}
         run: |
           set -euo pipefail
           set +x
@@ -271,19 +270,24 @@ jobs:
           printf '%s' "${OCIR_TOKEN}" | docker login gru.ocir.io \
             -u "${TENANCY_NAMESPACE}/${OCI_USERNAME}" \
             --password-stdin
+          echo "namespace=${TENANCY_NAMESPACE}" >> "${GITHUB_OUTPUT}"
           unset OCIR_TOKEN OCIR_SECRET_CONTENT_BASE64 OCI_CLI_KEY_CONTENT
 
-          OCIR_IMAGE="gru.ocir.io/${TENANCY_NAMESPACE}/solidarytech/${SERVICE_NAME}"
-          docker buildx build \
-            --platform linux/arm64,linux/amd64 \
-            --file "${SERVICE_PATH}/Dockerfile" \
-            --tag "${OCIR_IMAGE}:${GITHUB_SHA}" \
-            --tag "${OCIR_IMAGE}:latest" \
-            --push \
-            --cache-from "type=gha,scope=${SERVICE_NAME}" \
-            --cache-to "type=gha,mode=max,scope=${SERVICE_NAME}" \
-            "${SERVICE_PATH}"
-          echo "Imagem multi-arch publicada: ${OCIR_IMAGE}:${GITHUB_SHA} e :latest (linux/arm64, linux/amd64)."
+      - name: Construir e publicar imagem multi-arch no OCIR
+        if: inputs.push_image
+        uses: docker/build-push-action@v6
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/solidarytech-docker
+        with:
+          context: ${{ inputs.service_path }}
+          file: ${{ inputs.service_path }}/Dockerfile
+          platforms: linux/arm64,linux/amd64
+          push: true
+          tags: |
+            gru.ocir.io/${{ steps.ocir_auth.outputs.namespace }}/solidarytech/${{ inputs.service_name }}:${{ github.sha }}
+            gru.ocir.io/${{ steps.ocir_auth.outputs.namespace }}/solidarytech/${{ inputs.service_name }}:latest
+          cache-from: type=gha,scope=${{ inputs.service_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
 
       - name: Limpar credenciais temporárias OCI e Docker
         if: always() && inputs.push_image

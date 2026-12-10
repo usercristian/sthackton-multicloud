@@ -4,8 +4,8 @@ ARG ALPINE_VERSION=3.20
 # Estágio 1: Compilação do binário estático
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS builder
 
-ARG TARGETOS=linux
-ARG TARGETARCH=arm64
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 
@@ -17,7 +17,7 @@ RUN go mod download
 COPY . .
 
 # Compila o binário estático sem dependências C (CGO_ENABLED=0)
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
     go build -ldflags="-s -w" -o /out/donation-service .
 
 # Estágio 2: Imagem final mínima e segura
