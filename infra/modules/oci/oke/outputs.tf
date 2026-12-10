@@ -9,7 +9,7 @@ output "cluster_endpoint" {
 }
 
 output "node_pool_id" {
-  description = "OCID do Node Pool ARM64"
+  description = "OCID do Node Pool de Worker Nodes"
   value       = oci_containerengine_node_pool.arm64_pool.id
 }
 

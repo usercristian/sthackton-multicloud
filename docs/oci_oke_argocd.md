@@ -31,7 +31,7 @@ flowchart TB
             end
 
             subgraph PrivNet["Subnet Privada"]
-                subgraph OKE["OKE Cluster (ARM64 - VM.Standard.A2.Flex)"]
+                subgraph OKE["OKE Cluster (A1 ARM64 Always Free; E3/E4 x86 fallback)"]
                     Traefik["Traefik Proxy<br/>ns: traefik"]
                     Argo["ArgoCD<br/>ns: argocd (/argocd)"]
 
@@ -77,11 +77,11 @@ mindmap
   root((SolidaryTech OCI))
     OKE Cluster
       Control Plane Gerenciado
-      Node Pool ARM64 A2.Flex
+      Node Pool ARM64 A1.Flex; fallback x86 E3/E4 Flex
       Runtime CRI-O Enforcing
     OCIR Registry
       Endpoint gru.ocir.io
-      Imagens linux/arm64
+      Imagens linux/arm64 + linux/amd64
       Tags Imutáveis Full SHA
       Auth via ocir-secret
     ArgoCD
@@ -101,8 +101,8 @@ mindmap
 
 | Domínio | Recurso | Identificador / Endpoint | Função |
 | --- | --- | --- | --- |
-| **OKE** | Cluster Kubernetes | `solidarytech-oke-cluster` | Orquestração de containers em nós ARM64 (`VM.Standard.A2.Flex`) |
-| **OCIR** | Container Registry | `gru.ocir.io/<namespace>/solidarytech/*` | Armazenamento privado de imagens `linux/arm64` com tag `FULL_SHA` |
+| **OKE** | Cluster Kubernetes | `solidarytech-oke-cluster` | Nós `VM.Standard.A1.Flex` ARM64 por padrão; fallback x86 `E3/E4.Flex` sob demanda |
+| **OCIR** | Container Registry | `gru.ocir.io/<namespace>/solidarytech/*` | Armazenamento privado de imagens multi-arch (`linux/arm64`, `linux/amd64`) com tag `FULL_SHA` |
 | **ArgoCD** | GitOps Controller | `solidarytech-oci-prod` (`/argocd`) | Reconciliação contínua entre `k8s/overlays/oci-prod` e o cluster |
 | **Ingress** | Traefik + OCI LB | Subnet Pública (`:80`) | Ponto único de entrada HTTP para APIs e interface web do ArgoCD |
 | **Vault** | Cofre de Segredos | `solidarytech-vault-prod` | Guarda token OCIR, credenciais PostgreSQL e senha admin do ArgoCD |
@@ -124,13 +124,13 @@ sequenceDiagram
     participant OKE as OKE Nodes (CRI-O)
 
     Dev->>GH: Push em services/**
-    GH->>CI: Dispara build ARM64
+    GH->>CI: Dispara build multi-arch
     CI->>OCIR: docker buildx push :FULL_SHA
     CI->>GH: Commit [skip ci] em kustomization.yaml
     Argo->>GH: Polling / Detecção de novo SHA
     Argo->>OKE: Aplica Deployment atualizado
     OKE->>OCIR: Pull autenticado (ocir-secret @ gru.ocir.io)
-    OCIR-->>OKE: Imagem ARM64 verificada
+    OCIR-->>OKE: Imagem da arquitetura do worker selecionada
     OKE-->>Argo: RollingUpdate concluído (1/1 Ready)
 ```
 
@@ -200,3 +200,13 @@ stateDiagram-v2
 | **Supply Chain** | Imagens privadas no OCIR puxadas por `FULL_SHA` imutável | `k8s/overlays/oci-prod/kustomization.yaml` |
 | **Hardening Pods** | `allowPrivilegeEscalation: false` e `capabilities.drop: ["ALL"]` no `db-init` | `k8s/base/db-init-job.yaml` |
 | **FinOps & Estado** | Vault e OCIR desacoplados do `terraform destroy` (`removed { destroy = false }`) | `infra/environments/oci-prod/` |
+
+## 7. Capacidade dos Worker Nodes e fallback x86
+
+O Node Pool usa `VM.Standard.A1.Flex` como primeira opção ARM64, com imagem OKE `aarch64`. Na região `sa-saopaulo-1`, a disponibilidade de capacidade A1 pode variar; a OCI pode retornar `Out of host capacity` ao criar os workers mesmo quando a configuração do Terraform é válida.
+
+Após essa falha, o fallback é uma decisão manual: execute novamente `infra-oci-lifecycle.yml` com `action=apply` e `enable_x86_fallback=true`. O padrão usa `VM.Standard.E3.Flex`, 2 OCPUs e 12 GB de RAM; `VM.Standard.E4.Flex` também é homologado. Terraform seleciona a imagem OKE x86 (`x86_64`) de acordo com o shape efetivo e identifica o pool com a tag FinOps `CapacityMode=fallback-x86-ondemand`. O valor padrão de `enable_x86_fallback` permanece `false`; não há retry automático após um erro de capacidade.
+
+O A1 é a opção Always Free, sujeito aos limites e à disponibilidade do serviço. E3/E4 Flex são shapes x86 sob demanda, não cobertos pela opção Always Free; o uso pode gerar cobrança conforme shape, região e duração. Confira os preços vigentes da OCI antes de ativar o fallback e destrua o ambiente quando não estiver em uso.
+
+Para voltar ao A1 quando houver capacidade, execute o workflow com `enable_x86_fallback=false`. A troca de arquitetura exige recriação do Node Pool e pode causar indisponibilidade dos workloads durante a transição. O bootstrap aceita workers `arm64` e `amd64`, os manifests de observabilidade não restringem esses dois tipos de nó e as imagens dos microsserviços são publicadas para ambas as arquiteturas.

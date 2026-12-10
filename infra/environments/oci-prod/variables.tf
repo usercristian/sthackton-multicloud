@@ -35,9 +35,60 @@ variable "region" {
 }
 
 variable "oke_node_shape" {
-  description = "Shape ARM64 dos Worker Nodes do OKE"
+  description = "Shape padrão dos Worker Nodes do OKE"
   type        = string
-  default     = "VM.Standard.A2.Flex"
+  default     = "VM.Standard.A1.Flex"
+
+  validation {
+    condition = contains([
+      "VM.Standard.A1.Flex",
+      "VM.Standard.E3.Flex",
+      "VM.Standard.E4.Flex",
+    ], var.oke_node_shape)
+    error_message = "oke_node_shape deve ser VM.Standard.A1.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+  }
+}
+
+variable "enable_x86_fallback" {
+  description = "Ativa o Worker Node x86 sob demanda após decisão explícita"
+  type        = bool
+  default     = false
+}
+
+variable "fallback_worker_shape" {
+  description = "Shape x86 usado quando enable_x86_fallback=true"
+  type        = string
+  default     = "VM.Standard.E3.Flex"
+
+  validation {
+    condition = contains([
+      "VM.Standard.E3.Flex",
+      "VM.Standard.E4.Flex",
+    ], var.fallback_worker_shape)
+    error_message = "fallback_worker_shape deve ser VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+  }
+}
+
+variable "fallback_worker_ocpus" {
+  description = "OCPUs por Worker Node x86 no modo fallback"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.fallback_worker_ocpus > 0 && floor(var.fallback_worker_ocpus) == var.fallback_worker_ocpus
+    error_message = "fallback_worker_ocpus deve ser um inteiro maior que zero."
+  }
+}
+
+variable "fallback_worker_memory_gb" {
+  description = "Memória em GB por Worker Node x86 no modo fallback"
+  type        = number
+  default     = 12
+
+  validation {
+    condition     = var.fallback_worker_memory_gb > 0 && floor(var.fallback_worker_memory_gb) == var.fallback_worker_memory_gb
+    error_message = "fallback_worker_memory_gb deve ser um inteiro maior que zero."
+  }
 }
 
 variable "oke_node_count" {

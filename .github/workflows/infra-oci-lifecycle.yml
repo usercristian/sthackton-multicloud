@@ -18,6 +18,11 @@ on:
           - plan
           - apply
           - destroy
+      enable_x86_fallback:
+        description: "Ativar Worker Node x86 sob demanda (pode gerar custos)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: oci-infra-lifecycle
@@ -28,6 +33,7 @@ jobs:
     uses: ./.github/workflows/_reusable-terraform.yml
     with:
       action: ${{ github.event_name == 'pull_request' && 'plan' || inputs.action }}
+      enable_x86_fallback: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_x86_fallback || false }}
       working_directory: "infra/environments/oci-prod"
       oci_region: "sa-saopaulo-1"
       state_bucket: "solidarytech-tfstate-prod"

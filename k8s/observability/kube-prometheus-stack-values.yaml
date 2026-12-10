@@ -61,7 +61,6 @@ alertmanager:
     image:
       tag: v0.35.1
     nodeSelector:
-      kubernetes.io/arch: arm64
       kubernetes.io/os: linux
     resources:
       requests:
@@ -91,7 +90,6 @@ prometheusOperator:
   tls:
     enabled: false
   nodeSelector:
-    kubernetes.io/arch: arm64
     kubernetes.io/os: linux
   resources:
     requests:
@@ -111,7 +109,6 @@ prometheus:
     serviceMonitorSelector: {}
     serviceMonitorNamespaceSelector: {}
     nodeSelector:
-      kubernetes.io/arch: arm64
       kubernetes.io/os: linux
     resources:
       requests:
@@ -129,7 +126,6 @@ kubeStateMetrics:
 
 kube-state-metrics:
   nodeSelector:
-    kubernetes.io/arch: arm64
     kubernetes.io/os: linux
   resources:
     requests:
@@ -144,7 +140,6 @@ nodeExporter:
 
 prometheus-node-exporter:
   nodeSelector:
-    kubernetes.io/arch: arm64
     kubernetes.io/os: linux
   resources:
     requests:
@@ -177,7 +172,6 @@ grafana:
       cpu: 250m
       memory: 512Mi
   nodeSelector:
-    kubernetes.io/arch: arm64
     kubernetes.io/os: linux
   grafana.ini:
     paths:

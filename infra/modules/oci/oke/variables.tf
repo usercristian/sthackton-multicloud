@@ -25,9 +25,60 @@ variable "kubernetes_version" {
 }
 
 variable "node_shape" {
-  description = "Shape ARM64 dos Worker Nodes (ex: VM.Standard.A2.Flex ou VM.Standard.A1.Flex)"
+  description = "Shape dos Worker Nodes (A1 ARM64 Always Free ou E3/E4 x86 homologados)"
   type        = string
-  default     = "VM.Standard.A2.Flex"
+  default     = "VM.Standard.A1.Flex"
+
+  validation {
+    condition = contains([
+      "VM.Standard.A1.Flex",
+      "VM.Standard.E3.Flex",
+      "VM.Standard.E4.Flex",
+    ], var.node_shape)
+    error_message = "node_shape deve ser VM.Standard.A1.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+  }
+}
+
+variable "enable_x86_fallback" {
+  description = "Ativa o uso do shape x86 configurado para fallback"
+  type        = bool
+  default     = false
+}
+
+variable "fallback_worker_shape" {
+  description = "Shape x86 sob demanda usado quando enable_x86_fallback=true"
+  type        = string
+  default     = "VM.Standard.E3.Flex"
+
+  validation {
+    condition = contains([
+      "VM.Standard.E3.Flex",
+      "VM.Standard.E4.Flex",
+    ], var.fallback_worker_shape)
+    error_message = "fallback_worker_shape deve ser VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+  }
+}
+
+variable "fallback_worker_ocpus" {
+  description = "OCPUs por Worker Node x86 no modo fallback"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.fallback_worker_ocpus > 0 && floor(var.fallback_worker_ocpus) == var.fallback_worker_ocpus
+    error_message = "fallback_worker_ocpus deve ser um inteiro maior que zero."
+  }
+}
+
+variable "fallback_worker_memory_gb" {
+  description = "Memória em GB por Worker Node x86 no modo fallback"
+  type        = number
+  default     = 12
+
+  validation {
+    condition     = var.fallback_worker_memory_gb > 0 && floor(var.fallback_worker_memory_gb) == var.fallback_worker_memory_gb
+    error_message = "fallback_worker_memory_gb deve ser um inteiro maior que zero."
+  }
 }
 
 variable "fault_domains" {

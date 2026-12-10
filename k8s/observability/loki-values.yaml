@@ -38,7 +38,6 @@ singleBinary:
     - name: loki-data
       mountPath: /var/loki
   nodeSelector:
-    kubernetes.io/arch: arm64
     kubernetes.io/os: linux
   resources:
     requests:

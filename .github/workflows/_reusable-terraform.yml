@@ -7,6 +7,11 @@ on:
         description: "Ação a executar (plan, apply ou destroy)"
         required: true
         type: string
+      enable_x86_fallback:
+        description: "Ativa explicitamente o Worker Node x86 sob demanda"
+        required: false
+        type: boolean
+        default: false
       working_directory:
         description: "Diretório do ambiente Terraform"
         required: true
@@ -55,6 +60,7 @@ jobs:
       TF_VAR_fingerprint: ${{ secrets.OCI_FINGERPRINT }}
       TF_VAR_compartment_ocid: ${{ secrets.OCI_COMPARTMENT_OCID }}
       TF_VAR_region: ${{ inputs.oci_region }}
+      TF_VAR_enable_x86_fallback: ${{ inputs.enable_x86_fallback }}
 
     steps:
       - name: Checkout do código
@@ -562,6 +568,10 @@ jobs:
             echo "- **Vault Secret ID:** \`${{ steps.secrets_preflight.outputs.secret_id || steps.secrets_preflight_pr.outputs.secret_id }}\`"
             echo "- **Arquivo State:** \`${{ inputs.state_key }}\`"
             echo ""
+            if [[ "${{ inputs.enable_x86_fallback }}" == "true" ]]; then
+              echo "> **Aviso FinOps:** o fallback x86 (E3/E4 Flex) é sob demanda e pode gerar custos. Destrua o ambiente após o uso."
+              echo ""
+            fi
             if [[ -f /tmp/tf_outputs.md ]]; then
               cat /tmp/tf_outputs.md
             fi

@@ -1,7 +1,6 @@
 controller:
   type: daemonset
   nodeSelector:
-    kubernetes.io/arch: arm64
     kubernetes.io/os: linux
   volumes:
     extra:

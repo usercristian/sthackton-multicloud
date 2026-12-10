@@ -153,7 +153,7 @@ jobs:
           trivy fs --scanners vuln,secret --severity CRITICAL --exit-code 1 ${{ inputs.service_path }}
 
   # =========================================================================
-  # ESTÁGIO 4: Docker Build (ARM64) & Container Security Scan
+  # ESTÁGIO 4: Docker Build (multi-arch) & Container Security Scan
   # =========================================================================
   docker-build-and-scan:
     name: "4. Docker Build & Scan"
@@ -163,13 +163,15 @@ jobs:
       - name: Checkout do código
         uses: actions/checkout@v4
 
-      - name: Configurar QEMU (emulação ARM64)
+      - name: Configurar QEMU (emulação multi-arch)
         uses: docker/setup-qemu-action@v3
 
       - name: Configurar Docker Buildx
         uses: docker/setup-buildx-action@v3
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/solidarytech-docker
 
-      - name: Build da imagem Docker (linux/arm64)
+      - name: Build da imagem Docker para scan (linux/arm64)
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.service_path }}
@@ -178,8 +180,8 @@ jobs:
           push: false
           load: true
           tags: solidarytech/${{ inputs.service_name }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ inputs.service_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
 
       - name: Instalar Trivy CLI
         run: |
@@ -200,7 +202,7 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check oci-cli
 
-      - name: Publicar imagem ARM64 no OCIR
+      - name: Publicar imagem multi-arch no OCIR
         if: inputs.push_image
         env:
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
@@ -210,6 +212,7 @@ jobs:
           OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
           OCI_CLI_REGION: sa-saopaulo-1
           SERVICE_NAME: ${{ inputs.service_name }}
+          SERVICE_PATH: ${{ inputs.service_path }}
         run: |
           set -euo pipefail
           set +x
@@ -270,24 +273,22 @@ jobs:
             --password-stdin
           unset OCIR_TOKEN OCIR_SECRET_CONTENT_BASE64 OCI_CLI_KEY_CONTENT
 
-          LOCAL_IMAGE="solidarytech/${SERVICE_NAME}:${GITHUB_SHA}"
           OCIR_IMAGE="gru.ocir.io/${TENANCY_NAMESPACE}/solidarytech/${SERVICE_NAME}"
-          docker tag "${LOCAL_IMAGE}" "${OCIR_IMAGE}:${GITHUB_SHA}"
-          docker tag "${LOCAL_IMAGE}" "${OCIR_IMAGE}:latest"
-          docker push "${OCIR_IMAGE}:${GITHUB_SHA}"
-          docker push "${OCIR_IMAGE}:latest"
-          echo "Imagem publicada: ${OCIR_IMAGE}:${GITHUB_SHA} e :latest (linux/arm64)."
+          docker buildx build \
+            --platform linux/arm64,linux/amd64 \
+            --file "${SERVICE_PATH}/Dockerfile" \
+            --tag "${OCIR_IMAGE}:${GITHUB_SHA}" \
+            --tag "${OCIR_IMAGE}:latest" \
+            --push \
+            --cache-from "type=gha,scope=${SERVICE_NAME}" \
+            --cache-to "type=gha,mode=max,scope=${SERVICE_NAME}" \
+            "${SERVICE_PATH}"
+          echo "Imagem multi-arch publicada: ${OCIR_IMAGE}:${GITHUB_SHA} e :latest (linux/arm64, linux/amd64)."
 
       - name: Limpar credenciais temporárias OCI e Docker
         if: always() && inputs.push_image
         run: |
-          for directory in \
-            "${RUNNER_TEMP}/solidarytech-oci" \
-            "${RUNNER_TEMP}/solidarytech-docker"; do
-            if [[ -d "${directory}" ]]; then
-              rm -f "${directory}/config" \
-                "${directory}/oci_api_key.pem" \
-                "${directory}/config.json"
-              rmdir "${directory}"
-            fi
-          done
+          rm -f \
+            "${RUNNER_TEMP}/solidarytech-oci/config" \
+            "${RUNNER_TEMP}/solidarytech-oci/oci_api_key.pem" \
+            "${RUNNER_TEMP}/solidarytech-docker/config.json"

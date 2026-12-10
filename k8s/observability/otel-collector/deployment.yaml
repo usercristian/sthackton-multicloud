@@ -19,7 +19,6 @@ spec:
     spec:
       serviceAccountName: otel-collector
       nodeSelector:
-        kubernetes.io/arch: arm64
         kubernetes.io/os: linux
       securityContext:
         runAsNonRoot: true

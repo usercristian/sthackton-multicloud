@@ -36,7 +36,7 @@ data:
             "y": 0
           },
           "id": 1,
-          "title": "Saúde e consumo do cluster ARM64",
+          "title": "Saúde e consumo do cluster",
           "type": "row"
         },
         {
@@ -126,12 +126,12 @@ data:
           "id": 3,
           "targets": [
             {
-              "expr": "100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m]))) and on (instance) node_uname_info{machine=~\"aarch64|arm64\"}",
+              "expr": "100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m])))",
               "legendFormat": "{{instance}}",
               "refId": "A"
             }
           ],
-          "title": "CPU do nó ARM64",
+          "title": "CPU dos nós",
           "type": "timeseries"
         },
         {
@@ -154,12 +154,12 @@ data:
           "id": 4,
           "targets": [
             {
-              "expr": "100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) and on (instance) node_uname_info{machine=~\"aarch64|arm64\"}",
+              "expr": "100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)",
               "legendFormat": "{{instance}}",
               "refId": "A"
             }
           ],
-          "title": "Memória do nó ARM64",
+          "title": "Memória dos nós",
           "type": "timeseries"
         },
         {

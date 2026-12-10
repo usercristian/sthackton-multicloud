@@ -154,10 +154,15 @@ fi
 kubectl wait --for=condition=Ready nodes --all --timeout=180s
 NODES=$(kubectl get nodes -o json)
 NODE_COUNT=$(jq '.items | length' <<<"${NODES}")
-NON_ARM64_COUNT=$(jq '[.items[] | select(.status.nodeInfo.architecture != "arm64")] | length' \
+NON_SUPPORTED_ARCH_COUNT=$(jq '[.items[] | select(
+  .status.nodeInfo.architecture != "arm64" and
+  .status.nodeInfo.architecture != "amd64"
+)] | length' \
   <<<"${NODES}")
-if [[ "${NODE_COUNT}" -eq 0 || "${NON_ARM64_COUNT}" -ne 0 ]]; then
-  echo "ERRO: Esperados nós ARM64 Ready; encontrados ${NODE_COUNT} nós e ${NON_ARM64_COUNT} com arquitetura diferente." >&2
+NODE_ARCHITECTURES=$(jq -r '[.items[].status.nodeInfo.architecture] | unique | join(", ")' \
+  <<<"${NODES}")
+if [[ "${NODE_COUNT}" -eq 0 || "${NON_SUPPORTED_ARCH_COUNT}" -ne 0 ]]; then
+  echo "ERRO: Esperados nós Ready arm64 ou amd64; encontrados ${NODE_COUNT} nós, ${NON_SUPPORTED_ARCH_COUNT} com arquitetura não suportada (${NODE_ARCHITECTURES})." >&2
   exit 1
 fi
 
