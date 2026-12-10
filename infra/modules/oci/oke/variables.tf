@@ -24,8 +24,8 @@ variable "kubernetes_version" {
   default     = "v1.36.4"
 }
 
-variable "node_shape" {
-  description = "Shape dos Worker Nodes (A1/A2 ARM64 ou E3/E4 x86)"
+variable "worker_shape" {
+  description = "Shape ativo dos Worker Nodes"
   type        = string
   default     = "VM.Standard.A1.Flex"
 
@@ -35,8 +35,9 @@ variable "node_shape" {
       "VM.Standard.A2.Flex",
       "VM.Standard.E3.Flex",
       "VM.Standard.E4.Flex",
-    ], var.node_shape)
-    error_message = "node_shape deve ser VM.Standard.A1.Flex, VM.Standard.A2.Flex, VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+      "VM.Standard3.Flex",
+    ], var.worker_shape)
+    error_message = "worker_shape deve ser VM.Standard.A1.Flex, VM.Standard.A2.Flex, VM.Standard.E3.Flex, VM.Standard.E4.Flex ou VM.Standard3.Flex."
   }
 }
 
@@ -55,8 +56,9 @@ variable "fallback_worker_shape" {
     condition = contains([
       "VM.Standard.E3.Flex",
       "VM.Standard.E4.Flex",
+      "VM.Standard3.Flex",
     ], var.fallback_worker_shape)
-    error_message = "fallback_worker_shape deve ser VM.Standard.E3.Flex ou VM.Standard.E4.Flex."
+    error_message = "fallback_worker_shape deve ser VM.Standard.E3.Flex, VM.Standard.E4.Flex ou VM.Standard3.Flex."
   }
 }
 
@@ -88,16 +90,26 @@ variable "fault_domains" {
   default     = []
 }
 
-variable "node_ocpus" {
-  description = "Quantidade de OCPUs por Worker Node"
+variable "worker_ocpus" {
+  description = "Quantidade de OCPUs por Worker Node ativo"
   type        = number
-  default     = 1
+  default     = 2
+
+  validation {
+    condition     = var.worker_ocpus > 0 && floor(var.worker_ocpus) == var.worker_ocpus
+    error_message = "worker_ocpus deve ser um inteiro maior que zero."
+  }
 }
 
-variable "node_memory_in_gbs" {
-  description = "Memória RAM (GB) por Worker Node"
+variable "worker_memory_gb" {
+  description = "Memória RAM em GB por Worker Node ativo"
   type        = number
-  default     = 6
+  default     = 12
+
+  validation {
+    condition     = var.worker_memory_gb > 0 && floor(var.worker_memory_gb) == var.worker_memory_gb
+    error_message = "worker_memory_gb deve ser um inteiro maior que zero."
+  }
 }
 
 variable "node_count" {

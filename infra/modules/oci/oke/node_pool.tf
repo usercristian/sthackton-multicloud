@@ -10,16 +10,14 @@ data "oci_containerengine_node_pool_option" "oke_options" {
 locals {
   # Remove o prefixo 'v' (ex: v1.36.4 -> 1.36.4) para casar exatamente com o nome da imagem OKE
   k8s_clean_version = trimprefix(var.kubernetes_version, "v")
-  worker_shape      = var.enable_x86_fallback ? var.fallback_worker_shape : var.node_shape
-  worker_ocpus      = var.enable_x86_fallback ? var.fallback_worker_ocpus : var.node_ocpus
-  worker_memory_gb  = var.enable_x86_fallback ? var.fallback_worker_memory_gb : var.node_memory_in_gbs
+  worker_shape      = var.enable_x86_fallback ? var.fallback_worker_shape : var.worker_shape
+  worker_ocpus      = var.enable_x86_fallback ? var.fallback_worker_ocpus : var.worker_ocpus
+  worker_memory_gb  = var.enable_x86_fallback ? var.fallback_worker_memory_gb : var.worker_memory_gb
   worker_arch = contains([
     "VM.Standard.A1.Flex",
     "VM.Standard.A2.Flex",
   ], local.worker_shape) ? "aarch64" : "x86_64"
-  capacity_mode = local.worker_shape == "VM.Standard.A1.Flex" ? "primary-arm64-free" : (
-    local.worker_arch == "aarch64" ? "primary-arm64-ondemand" : "fallback-x86-ondemand"
-  )
+  capacity_mode = local.worker_shape == "VM.Standard.A1.Flex" ? "always-free-arm64" : "ondemand-fallback"
 
   worker_image_sources = [
     for s in data.oci_containerengine_node_pool_option.oke_options.sources : s

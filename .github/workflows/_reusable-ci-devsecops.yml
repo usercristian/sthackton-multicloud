@@ -34,44 +34,6 @@ on:
 
 jobs:
   # =========================================================================
-  # ESTÁGIO 1: Build & Unit Test
-  # =========================================================================
-  build-and-test:
-    name: "1. Build & Test"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout do código
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        if: inputs.language == 'go'
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: ${{ inputs.service_path }}/go.mod
-
-      - name: Build e Testes Unitários (Go)
-        if: inputs.language == 'go'
-        working-directory: ${{ inputs.service_path }}
-        run: |
-          go build -v ./...
-          go test -v ./...
-
-      - name: Setup Python
-        if: inputs.language == 'python'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Instalar Dependências e Rodar Testes (Python)
-        if: inputs.language == 'python'
-        working-directory: ${{ inputs.service_path }}
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest
-          python -m py_compile app.py
-          pytest || [ $? -eq 5 ]
-
-  # =========================================================================
   # ESTÁGIO 2: Linter / Static Analysis
   # =========================================================================
   lint:
@@ -157,7 +119,7 @@ jobs:
   # =========================================================================
   docker-build-and-scan:
     name: "4. Docker Build & Scan"
-    needs: [build-and-test, lint, security-sast-sca]
+    needs: [lint, security-sast-sca]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout do código

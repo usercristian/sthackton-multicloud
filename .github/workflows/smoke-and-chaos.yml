@@ -1,0 +1,723 @@
+name: Smoke, APM e Chaos OKE
+run-name: Smoke/APM/chaos - ${{ inputs.mode }} - ${{ inputs.target_service }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Tipo de validação remota
+        required: true
+        type: choice
+        default: smoke-and-apm
+        options:
+          - smoke-and-apm
+          - chaos-self-healing
+      apm_traffic_iterations:
+        description: Ciclos de GET/POST por microsserviço (limite 50)
+        required: true
+        type: number
+        default: 15
+      target_service:
+        description: Deployment usado no teste controlado de chaos
+        required: true
+        type: choice
+        default: donation-service
+        options:
+          - donation-service
+          - ngo-service
+          - volunteer-service
+      confirm_chaos:
+        description: Informe yes para autorizar o teste de indisponibilidade
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: smoke-and-chaos-oci-prod
+  cancel-in-progress: false
+
+jobs:
+  remote-validation:
+    name: Smoke, APM e recuperação no OKE
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+      OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_CLI_REGION: sa-saopaulo-1
+      SUPPRESS_LABEL_WARNING: "True"
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Validar inputs e confirmação de chaos
+        id: inputs
+        env:
+          MODE: ${{ inputs.mode }}
+          ITERATIONS: ${{ inputs.apm_traffic_iterations }}
+          TARGET_SERVICE: ${{ inputs.target_service }}
+          CONFIRM_CHAOS: ${{ inputs.confirm_chaos }}
+        run: |
+          set -euo pipefail
+          if [[ "${MODE}" != "smoke-and-apm" && "${MODE}" != "chaos-self-healing" ]]; then
+            echo "Modo não autorizado." >&2
+            exit 1
+          fi
+          if [[ ! "${ITERATIONS}" =~ ^[0-9]+$ ]] ||
+            (( ITERATIONS < 1 || ITERATIONS > 50 )); then
+            echo "apm_traffic_iterations deve ser um inteiro entre 1 e 50." >&2
+            exit 1
+          fi
+          case "${TARGET_SERVICE}" in
+            ngo-service|volunteer-service|donation-service) ;;
+            *)
+              echo "Serviço fora da allowlist." >&2
+              exit 1
+              ;;
+          esac
+          if [[ "${MODE}" == "chaos-self-healing" &&
+            "${CONFIRM_CHAOS}" != "yes" ]]; then
+            echo "O modo chaos-self-healing exige confirm_chaos=yes." >&2
+            exit 1
+          fi
+          {
+            echo "mode=${MODE}"
+            echo "iterations=${ITERATIONS}"
+            echo "target_service=${TARGET_SERVICE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Preparar Python para OCI CLI
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar OCI CLI
+        run: python -m pip install --disable-pip-version-check oci-cli
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.4
+
+      - name: Configurar OCI CLI e credenciais temporárias
+        env:
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          : "${OCI_CLI_TENANCY:?Secret OCI_TENANCY_OCID não configurado}"
+          : "${OCI_CLI_USER:?Secret OCI_USER_OCID não configurado}"
+          : "${OCI_CLI_FINGERPRINT:?Secret OCI_FINGERPRINT não configurado}"
+          : "${OCI_CLI_KEY_CONTENT:?Secret OCI_PRIVATE_KEY não configurado}"
+          : "${OCI_CLI_COMPARTMENT:?Secret OCI_COMPARTMENT_OCID não configurado}"
+
+          mkdir -m 700 -p "${HOME}/.oci"
+          umask 077
+          OCI_KEY_FILE="${RUNNER_TEMP}/solidarytech-smoke-chaos-oci.pem"
+          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" \
+            "${OCI_CLI_FINGERPRINT}" \
+            "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" \
+            "${OCI_KEY_FILE}" > "${HOME}/.oci/config"
+          chmod 600 "${OCI_KEY_FILE}" "${HOME}/.oci/config"
+          unset OCI_CLI_KEY_CONTENT
+
+      - name: Ler OKE cluster ID do Terraform State
+        id: cluster
+        working-directory: infra/environments/oci-prod
+        run: |
+          set -euo pipefail
+          TENANCY_NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get \
+            --query 'data' \
+            --raw-output)
+          terraform init -input=false \
+            -backend-config="namespace=${TENANCY_NAMESPACE}" \
+            -backend-config="bucket=solidarytech-tfstate-prod" \
+            -backend-config="key=oci-prod/terraform.tfstate" \
+            -backend-config="region=${OCI_CLI_REGION}"
+          OUTPUTS=$(terraform output -json)
+          OKE_CLUSTER_ID=$(jq -r '.oke_cluster_id.value // empty' <<<"${OUTPUTS}")
+          if [[ ! "${OKE_CLUSTER_ID}" =~ ^ocid1\.cluster\.[A-Za-z0-9._-]+$ ]]; then
+            echo "O output oke_cluster_id está ausente ou inválido." >&2
+            exit 1
+          fi
+          CLUSTER_JSON=$(oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster get \
+            --cluster-id "${OKE_CLUSTER_ID}" \
+            --query 'data')
+          if [[ "$(jq -r '."lifecycle-state" // empty' <<<"${CLUSTER_JSON}")" != "ACTIVE" ]]; then
+            echo "O cluster OKE não está ACTIVE." >&2
+            exit 1
+          fi
+          echo "oke_cluster_id=${OKE_CLUSTER_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Liberar temporariamente TCP/6443 para o runner
+        id: security-access
+        env:
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          is_ipv4() {
+            python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+              "$1" >/dev/null 2>&1
+          }
+          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com \
+            | tr -d '[:space:]') || RUNNER_IP=""
+          if ! is_ipv4 "${RUNNER_IP}"; then
+            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip \
+              | tr -d '[:space:]') || RUNNER_IP=""
+          fi
+          if ! is_ipv4 "${RUNNER_IP}"; then
+            echo "Não foi possível obter um IPv4 público válido para o runner." >&2
+            exit 1
+          fi
+          RUNNER_CIDR="${RUNNER_IP}/32"
+
+          SECURITY_LISTS=$(oci network security-list list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" \
+            --display-name "solidarytech-sl-public-lb" \
+            --lifecycle-state AVAILABLE \
+            --all \
+            --query 'data')
+          MATCHING_LISTS=$(jq -c \
+            '[.[] | select(."display-name" == "solidarytech-sl-public-lb" and ."lifecycle-state" == "AVAILABLE")]' \
+            <<<"${SECURITY_LISTS}")
+          if [[ "$(jq 'length' <<<"${MATCHING_LISTS}")" -ne 1 ]]; then
+            echo "Esperada exatamente uma Security List AVAILABLE solidarytech-sl-public-lb." >&2
+            exit 1
+          fi
+          SECURITY_LIST_ID=$(jq -r '.[0].id' <<<"${MATCHING_LISTS}")
+          RULE_DESCRIPTION="gh-actions-smoke-chaos-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "security_list_id=${SECURITY_LIST_ID}"
+            echo "runner_cidr=${RUNNER_CIDR}"
+            echo "rule_description=${RULE_DESCRIPTION}"
+          } >> "${GITHUB_OUTPUT}"
+
+          SOURCE_FILE="${RUNNER_TEMP}/smoke-chaos-rules-source.json"
+          UPDATE_FILE="${RUNNER_TEMP}/smoke-chaos-rules-update.json"
+          OPENED=0
+          for attempt in 1 2 3; do
+            SECURITY_LIST_JSON=$(oci network security-list get \
+              --security-list-id "${SECURITY_LIST_ID}")
+            RULES=$(jq -c '.data["ingress-security-rules"]' <<<"${SECURITY_LIST_JSON}")
+            ETAG=$(jq -r '.etag // empty' <<<"${SECURITY_LIST_JSON}")
+            if [[ -z "${ETAG}" || "${RULES}" == "null" ]]; then
+              echo "Resposta da Security List sem regras ou ETag." >&2
+              exit 1
+            fi
+            printf '%s\n' "${RULES}" > "${SOURCE_FILE}"
+            RESULT=$(python3 "${SECURITY_LIST_HELPER}" add \
+              "${SOURCE_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESCRIPTION}")
+            if [[ "$(jq -r '.rule_added' <<<"${RESULT}")" == "false" ]]; then
+              OPENED=1
+              break
+            fi
+            if oci network security-list update \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" \
+              --if-match "${ETAG}" \
+              --force \
+              --wait-for-state AVAILABLE \
+              --max-wait-seconds 180 \
+              >/dev/null; then
+              OPENED=1
+              break
+            fi
+            echo "Security List alterada concorrentemente; nova tentativa ${attempt}/3." >&2
+            sleep $((attempt * 5))
+          done
+          if [[ "${OPENED}" -ne 1 ]]; then
+            echo "Não foi possível liberar temporariamente TCP/6443." >&2
+            exit 1
+          fi
+          echo "Regra temporária TCP/6443 criada ou já existente para esta execução."
+
+      - name: Gerar kubeconfig do OKE
+        env:
+          OKE_CLUSTER_ID: ${{ steps.cluster.outputs.oke_cluster_id }}
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="${RUNNER_TEMP}/solidarytech-smoke-chaos-kubeconfig"
+          echo "KUBECONFIG=${KUBECONFIG}" >> "${GITHUB_ENV}"
+          mkdir -m 700 -p "${HOME}/.kube"
+          oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
+            --cluster-id "${OKE_CLUSTER_ID}" \
+            --file "${KUBECONFIG}" \
+            --overwrite \
+            --token-version 2.0.0 \
+            --kube-endpoint PUBLIC_ENDPOINT
+          chmod 600 "${KUBECONFIG}"
+          kubectl get --raw='/readyz' >/dev/null
+
+      - name: Descobrir Ingress e validar configuração Datadog
+        id: endpoint
+        run: |
+          set -euo pipefail
+          TRAEFIK_JSON=$(kubectl --namespace traefik get service traefik -o json)
+          LB_HOST=$(jq -r \
+            '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty' \
+            <<<"${TRAEFIK_JSON}")
+          if [[ -z "${LB_HOST}" ]]; then
+            INGRESS_JSON=$(kubectl --namespace solidarytech get ingress solidarytech -o json)
+            LB_HOST=$(jq -r \
+              '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty' \
+              <<<"${INGRESS_JSON}")
+          fi
+          if [[ -z "${LB_HOST}" ]]; then
+            echo "O LoadBalancer externo do Ingress ainda não possui IP ou hostname." >&2
+            exit 1
+          fi
+          if [[ "${LB_HOST}" == *:* && "${LB_HOST}" != \[*\] ]]; then
+            LB_HOST="[${LB_HOST}]"
+          fi
+          BASE_URL="http://${LB_HOST}"
+
+          DATADOG_KEY_PRESENT=$(kubectl --namespace observability \
+            get secret datadog-secret \
+            --ignore-not-found \
+            -o jsonpath='{.data.api-key}')
+          if [[ -z "${DATADOG_KEY_PRESENT}" ]]; then
+            echo "Secret datadog-secret/api-key ausente; APM Datadog não está configurado." >&2
+            exit 1
+          fi
+          echo "base_url=${BASE_URL}" >> "${GITHUB_OUTPUT}"
+          echo "Datadog secret presente; seu conteúdo não foi lido nem exibido."
+          echo "Ingress externo descoberto: ${BASE_URL}"
+
+      - name: Validar /health via port-forward
+        id: health
+        run: |
+          set -euo pipefail
+
+          check_health() {
+            local service="$1"
+            local local_port="$2"
+            local service_port pid response
+            service_port=$(kubectl --namespace solidarytech get service "${service}" \
+              -o jsonpath='{.spec.ports[0].port}')
+            if [[ ! "${service_port}" =~ ^[0-9]+$ ]]; then
+              echo "Porta inválida para ${service}." >&2
+              return 1
+            fi
+            kubectl port-forward --address 127.0.0.1 \
+              --namespace solidarytech \
+              "service/${service}" \
+              "${local_port}:${service_port}" \
+              >"${RUNNER_TEMP}/${service}-health-port-forward.log" 2>&1 &
+            pid=$!
+            response=""
+            for attempt in {1..20}; do
+              if response=$(curl --fail --silent --max-time 3 \
+                "http://127.0.0.1:${local_port}/health" 2>/dev/null) &&
+                jq -e '.status == "ok"' <<<"${response}" >/dev/null; then
+                break
+              fi
+              response=""
+              sleep 2
+            done
+            kill "${pid}" 2>/dev/null || true
+            wait "${pid}" 2>/dev/null || true
+            if [[ -z "${response}" ]]; then
+              cat "${RUNNER_TEMP}/${service}-health-port-forward.log" >&2
+              echo "Health check falhou para ${service}." >&2
+              return 1
+            fi
+            echo "${service} /health: OK"
+          }
+
+          check_health ngo-service 18081
+          check_health volunteer-service 18083
+          check_health donation-service 18082
+          echo "result=3/3" >> "${GITHUB_OUTPUT}"
+
+      - name: Gerar tráfego GET/POST para APM
+        id: apm-traffic
+        env:
+          BASE_URL: ${{ steps.endpoint.outputs.base_url }}
+          ITERATIONS: ${{ steps.inputs.outputs.iterations }}
+        run: |
+          set -euo pipefail
+          CALLS=0
+          LAST_NGO_ID=""
+
+          for iteration in $(seq 1 "${ITERATIONS}"); do
+            TEST_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${iteration}"
+            NGO_EMAIL="apm-ngo-${TEST_ID}@example.test"
+            VOLUNTEER_EMAIL="apm-volunteer-${TEST_ID}@example.test"
+
+            NGO_PAYLOAD=$(jq -nc \
+              --arg name "APM smoke NGO ${TEST_ID}" \
+              --arg email "${NGO_EMAIL}" \
+              '{name: $name, email: $email, cause: "APM smoke", city: "CI"}')
+            NGO_RESPONSE=$(curl --fail --silent --show-error \
+              --connect-timeout 5 --max-time 15 \
+              -H 'Content-Type: application/json' \
+              --data "${NGO_PAYLOAD}" \
+              "${BASE_URL}/ngos")
+            NGO_ID=$(jq -er '.id | select(type == "number")' <<<"${NGO_RESPONSE}")
+            if [[ ! "${NGO_ID}" =~ ^[0-9]+$ ]]; then
+              echo "POST /ngos não retornou um id numérico." >&2
+              exit 1
+            fi
+            curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+              "${BASE_URL}/ngos" >/dev/null
+
+            VOLUNTEER_PAYLOAD=$(jq -nc \
+              --arg name "APM smoke volunteer ${TEST_ID}" \
+              --arg email "${VOLUNTEER_EMAIL}" \
+              --argjson ngo_id "${NGO_ID}" \
+              '{name: $name, email: $email, ngo_id: $ngo_id}')
+            VOLUNTEER_RESPONSE=$(curl --fail --silent --show-error \
+              --connect-timeout 5 --max-time 15 \
+              -H 'Content-Type: application/json' \
+              --data "${VOLUNTEER_PAYLOAD}" \
+              "${BASE_URL}/volunteers")
+            jq -e '.volunteer_id | type == "string" and length > 0' \
+              <<<"${VOLUNTEER_RESPONSE}" >/dev/null
+            curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+              "${BASE_URL}/volunteers/${NGO_ID}" >/dev/null
+
+            DONATION_PAYLOAD=$(jq -nc \
+              --argjson ngo_id "${NGO_ID}" \
+              --arg donor_name "APM smoke donor ${TEST_ID}" \
+              '{ngo_id: $ngo_id, amount: 1.25, donor_name: $donor_name}')
+            DONATION_RESPONSE=$(curl --fail --silent --show-error \
+              --connect-timeout 5 --max-time 15 \
+              -H 'Content-Type: application/json' \
+              --data "${DONATION_PAYLOAD}" \
+              "${BASE_URL}/donations")
+            jq -e '.status == "APPROVED"' <<<"${DONATION_RESPONSE}" >/dev/null
+            curl --fail --silent --show-error --connect-timeout 5 --max-time 15 \
+              "${BASE_URL}/donations" >/dev/null
+
+            CALLS=$((CALLS + 6))
+            LAST_NGO_ID="${NGO_ID}"
+            sleep 1
+          done
+
+          echo "iterations=${ITERATIONS}" >> "${GITHUB_OUTPUT}"
+          echo "http_calls=${CALLS}" >> "${GITHUB_OUTPUT}"
+          echo "ngo_id=${LAST_NGO_ID}" >> "${GITHUB_OUTPUT}"
+          echo "result=passed" >> "${GITHUB_OUTPUT}"
+          echo "Tráfego APM concluído: ${ITERATIONS} ciclos, ${CALLS} requisições HTTP."
+
+      - name: Simular indisponibilidade controlada
+        id: chaos
+        if: steps.inputs.outputs.mode == 'chaos-self-healing'
+        env:
+          SERVICE: ${{ steps.inputs.outputs.target_service }}
+        run: |
+          set -euo pipefail
+          DEPLOYMENT_JSON=$(kubectl --namespace solidarytech \
+            get "deployment/${SERVICE}" -o json)
+          ORIGINAL_REPLICAS=$(jq -r '.spec.replicas // 1' <<<"${DEPLOYMENT_JSON}")
+          if [[ ! "${ORIGINAL_REPLICAS}" =~ ^[1-9][0-9]*$ ]] ||
+            (( ORIGINAL_REPLICAS > 10 )); then
+            echo "O teste exige entre 1 e 10 réplicas desejadas antes do chaos." >&2
+            exit 1
+          fi
+          AVAILABLE_REPLICAS=$(jq -r '.status.availableReplicas // 0' <<<"${DEPLOYMENT_JSON}")
+          if (( AVAILABLE_REPLICAS < ORIGINAL_REPLICAS )); then
+            echo "O Deployment já está degradado; o teste não será iniciado." >&2
+            exit 1
+          fi
+
+          STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          STARTED_EPOCH=$(date -u +%s)
+          {
+            echo "original_replicas=${ORIGINAL_REPLICAS}"
+            echo "started_at=${STARTED_AT}"
+            echo "started_epoch=${STARTED_EPOCH}"
+            echo "started=true"
+          } >> "${GITHUB_OUTPUT}"
+
+          kubectl annotate "deployment/${SERVICE}" \
+            --namespace solidarytech \
+            "solidarytech.org/chaos-restore-replicas=${ORIGINAL_REPLICAS}" \
+            --overwrite
+          kubectl scale "deployment/${SERVICE}" \
+            --namespace solidarytech \
+            --replicas=0
+          echo "Deployment ${SERVICE} escalado para zero; aguardando Alertmanager e self-healing."
+
+      - name: Aguardar Alertmanager e self-healing (máximo 6 minutos)
+        id: recovery
+        if: steps.inputs.outputs.mode == 'chaos-self-healing'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SERVICE: ${{ steps.inputs.outputs.target_service }}
+          ORIGINAL_REPLICAS: ${{ steps.chaos.outputs.original_replicas }}
+          STARTED_AT: ${{ steps.chaos.outputs.started_at }}
+          STARTED_EPOCH: ${{ steps.chaos.outputs.started_epoch }}
+          BASE_URL: ${{ steps.endpoint.outputs.base_url }}
+          NGO_ID: ${{ steps.apm-traffic.outputs.ngo_id }}
+        run: |
+          set -euo pipefail
+          DEADLINE=$((SECONDS + 360))
+          SELF_HEALING_RUN_ID=""
+          SELF_HEALING_CONCLUSION=""
+          FAILURE_PATH="/donations"
+          case "${SERVICE}" in
+            ngo-service) FAILURE_PATH="/ngos" ;;
+            volunteer-service) FAILURE_PATH="/volunteers/${NGO_ID}" ;;
+          esac
+
+          while (( SECONDS < DEADLINE )); do
+            RUNS_JSON=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/self-healing.yml/runs" \
+              -f event=repository_dispatch \
+              -f "created=>=${STARTED_AT}")
+            RUN_RESULT=$(jq -r --arg service "${SERVICE}" '
+              [.workflow_runs[]?
+                | select(.display_title == ("Self-healing " + $service))
+                | select(.event == "repository_dispatch")]
+              | sort_by(.created_at)
+              | last
+              | if . == null then "" else
+                  [.id, .status, (.conclusion // "")] | @tsv
+                end
+            ' <<<"${RUNS_JSON}")
+            if [[ -n "${RUN_RESULT}" ]]; then
+              IFS=$'\t' read -r SELF_HEALING_RUN_ID RUN_STATUS SELF_HEALING_CONCLUSION \
+                <<<"${RUN_RESULT}"
+            else
+              RUN_STATUS=""
+            fi
+
+            DEPLOYMENT_JSON=$(kubectl --namespace solidarytech \
+              get "deployment/${SERVICE}" -o json)
+            DESIRED=$(jq -r '.spec.replicas // 1' <<<"${DEPLOYMENT_JSON}")
+            AVAILABLE=$(jq -r '.status.availableReplicas // 0' <<<"${DEPLOYMENT_JSON}")
+            if [[ "${RUN_STATUS:-}" == "completed" &&
+              "${SELF_HEALING_CONCLUSION}" == "success" &&
+              "${DESIRED}" == "${ORIGINAL_REPLICAS}" ]] &&
+              (( AVAILABLE >= ORIGINAL_REPLICAS )); then
+              kubectl rollout status "deployment/${SERVICE}" \
+                --namespace solidarytech \
+                --timeout=30s
+              RECOVERY_SECONDS=$(( $(date -u +%s) - STARTED_EPOCH ))
+              {
+                echo "self_healing_run_id=${SELF_HEALING_RUN_ID}"
+                echo "recovery_seconds=${RECOVERY_SECONDS}"
+                echo "result=self-healed"
+              } >> "${GITHUB_OUTPUT}"
+              echo "Self-healing restaurou ${SERVICE} em ${RECOVERY_SECONDS}s."
+              exit 0
+            fi
+
+            curl --silent --output /dev/null --max-time 5 \
+              "${BASE_URL}${FAILURE_PATH}" || true
+            sleep 10
+          done
+
+          echo "result=timeout" >> "${GITHUB_OUTPUT}"
+          echo "self_healing_run_id=${SELF_HEALING_RUN_ID}" >> "${GITHUB_OUTPUT}"
+          echo "recovery_seconds=not-recovered" >> "${GITHUB_OUTPUT}"
+          echo "Alertmanager/self-healing não restaurou ${SERVICE} em até 6 minutos." >&2
+          exit 1
+
+      - name: Fallback de restauração e remoção da anotação de chaos
+        id: fallback
+        if: always() && steps.chaos.outputs.started == 'true'
+        env:
+          SERVICE: ${{ steps.inputs.outputs.target_service }}
+          ORIGINAL_REPLICAS: ${{ steps.chaos.outputs.original_replicas }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${ORIGINAL_REPLICAS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Réplicas originais ausentes ou inválidas; não é possível restaurar." >&2
+            exit 1
+          fi
+
+          DEPLOYMENT_JSON=""
+          for attempt in {1..3}; do
+            if DEPLOYMENT_JSON=$(kubectl --namespace solidarytech \
+              get "deployment/${SERVICE}" -o json); then
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [[ -z "${DEPLOYMENT_JSON}" ]]; then
+            echo "Falha ao consultar o Deployment para a restauração fallback." >&2
+            exit 1
+          fi
+
+          DESIRED=$(jq -r '.spec.replicas // 1' <<<"${DEPLOYMENT_JSON}")
+          AVAILABLE=$(jq -r '.status.availableReplicas // 0' <<<"${DEPLOYMENT_JSON}")
+          FALLBACK_USED=false
+          if [[ "${DESIRED}" != "${ORIGINAL_REPLICAS}" ]] ||
+            (( AVAILABLE < ORIGINAL_REPLICAS )); then
+            echo "Aplicando fallback para ${ORIGINAL_REPLICAS} réplicas."
+            FALLBACK_USED=true
+            kubectl scale "deployment/${SERVICE}" \
+              --namespace solidarytech \
+              --replicas="${ORIGINAL_REPLICAS}"
+          else
+            echo "O Deployment já foi restaurado pelo self-healing."
+          fi
+          kubectl rollout status "deployment/${SERVICE}" \
+            --namespace solidarytech \
+            --timeout=180s
+          DEPLOYMENT_JSON=$(kubectl --namespace solidarytech \
+            get "deployment/${SERVICE}" -o json)
+          if jq -e \
+            '.metadata.annotations["solidarytech.org/chaos-restore-replicas"] != null' \
+            <<<"${DEPLOYMENT_JSON}" >/dev/null; then
+            kubectl annotate "deployment/${SERVICE}" \
+              --namespace solidarytech \
+              "solidarytech.org/chaos-restore-replicas-"
+          fi
+          echo "restored=true" >> "${GITHUB_OUTPUT}"
+          echo "fallback_used=${FALLBACK_USED}" >> "${GITHUB_OUTPUT}"
+
+      - name: Revogar TCP/6443 e limpar credenciais temporárias
+        id: cleanup
+        if: always()
+        env:
+          SECURITY_LIST_ID: ${{ steps.security-access.outputs.security_list_id }}
+          RUNNER_CIDR: ${{ steps.security-access.outputs.runner_cidr }}
+          RULE_DESCRIPTION: ${{ steps.security-access.outputs.rule_description }}
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
+          cleanup_files() {
+            rm -f \
+              "${HOME}/.oci/config" \
+              "${RUNNER_TEMP}/solidarytech-smoke-chaos-oci.pem" \
+              "${RUNNER_TEMP}/solidarytech-smoke-chaos-kubeconfig" \
+              "${RUNNER_TEMP}/smoke-chaos-rules-source.json" \
+              "${RUNNER_TEMP}/smoke-chaos-rules-update.json" \
+              "${RUNNER_TEMP}/ngo-service-health-port-forward.log" \
+              "${RUNNER_TEMP}/volunteer-service-health-port-forward.log" \
+              "${RUNNER_TEMP}/donation-service-health-port-forward.log"
+          }
+          trap cleanup_files EXIT
+
+          if [[ -z "${SECURITY_LIST_ID}" || -z "${RUNNER_CIDR}" ||
+            -z "${RULE_DESCRIPTION}" ]]; then
+            echo "Nenhuma regra TCP/6443 desta execução foi criada."
+            echo "security_access=not-created" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          CURRENT_FILE="${RUNNER_TEMP}/smoke-chaos-rules-current.json"
+          UPDATE_FILE="${RUNNER_TEMP}/smoke-chaos-rules-update.json"
+          REVOKED=0
+          for attempt in 1 2 3; do
+            if ! SECURITY_LIST_JSON=$(oci network security-list get \
+              --security-list-id "${SECURITY_LIST_ID}"); then
+              echo "Falha ao consultar Security List para revogação (${attempt}/3)." >&2
+              sleep $((attempt * 5))
+              continue
+            fi
+            RULES=$(jq -c '.data["ingress-security-rules"]' <<<"${SECURITY_LIST_JSON}")
+            ETAG=$(jq -r '.etag // empty' <<<"${SECURITY_LIST_JSON}")
+            if [[ -z "${ETAG}" || "${RULES}" == "null" ]]; then
+              echo "Resposta da Security List sem regras ou ETag." >&2
+              sleep $((attempt * 5))
+              continue
+            fi
+            printf '%s\n' "${RULES}" > "${CURRENT_FILE}"
+            if ! REMOVED_COUNT=$(python3 "${SECURITY_LIST_HELPER}" remove \
+              "${CURRENT_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESCRIPTION}"); then
+              sleep $((attempt * 5))
+              continue
+            fi
+            if [[ "${REMOVED_COUNT}" -gt 0 ]] &&
+              ! oci network security-list update \
+                --security-list-id "${SECURITY_LIST_ID}" \
+                --ingress-security-rules "file://${UPDATE_FILE}" \
+                --if-match "${ETAG}" \
+                --force \
+                --wait-for-state AVAILABLE \
+                --max-wait-seconds 180 \
+                >/dev/null; then
+              sleep $((attempt * 5))
+              continue
+            fi
+
+            if ! SECURITY_LIST_JSON=$(oci network security-list get \
+              --security-list-id "${SECURITY_LIST_ID}"); then
+              sleep $((attempt * 5))
+              continue
+            fi
+            printf '%s\n' \
+              "$(jq -c '.data["ingress-security-rules"]' <<<"${SECURITY_LIST_JSON}")" \
+              > "${CURRENT_FILE}"
+            if python3 "${SECURITY_LIST_HELPER}" check \
+              "${CURRENT_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESCRIPTION}" \
+              >/dev/null; then
+              REVOKED=1
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+
+          if [[ "${REVOKED}" -ne 1 ]]; then
+            echo "A regra TCP/6443 desta execução não foi revogada ou verificada." >&2
+            exit 1
+          fi
+          echo "security_access=revoked-and-verified" >> "${GITHUB_OUTPUT}"
+          echo "Regra TCP/6443 revogada e ausência confirmada."
+
+      - name: Publicar resumo da validação remota
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          MODE: ${{ steps.inputs.outputs.mode }}
+          ITERATIONS: ${{ steps.apm-traffic.outputs.iterations }}
+          HTTP_CALLS: ${{ steps.apm-traffic.outputs.http_calls }}
+          APM_RESULT: ${{ steps.apm-traffic.outputs.result }}
+          HEALTH_STATUS: ${{ steps.health.outputs.result }}
+          BASE_URL: ${{ steps.endpoint.outputs.base_url }}
+          SERVICE: ${{ steps.inputs.outputs.target_service }}
+          RECOVERY_RESULT: ${{ steps.recovery.outputs.result }}
+          SELF_HEALING_RUN_ID: ${{ steps.recovery.outputs.self_healing_run_id }}
+          RECOVERY_SECONDS: ${{ steps.recovery.outputs.recovery_seconds }}
+          FALLBACK_STATUS: ${{ steps.fallback.outputs.restored }}
+          FALLBACK_USED: ${{ steps.fallback.outputs.fallback_used }}
+          SECURITY_ACCESS: ${{ steps.cleanup.outputs.security_access }}
+        run: |
+          set -u
+          {
+            echo "## Smoke, APM e chaos OKE"
+            echo
+            echo "| Verificação | Resultado |"
+            echo "|---|---|"
+            echo "| Job | \`${JOB_STATUS}\` |"
+            echo "| Modo | \`${MODE:-não validado}\` |"
+            echo "| Ingress | \`${BASE_URL:-não descoberto}\` |"
+            echo "| Health checks | \`${HEALTH_STATUS:-não concluídos}\` |"
+            echo "| Rotas APM | \`/ngos\` GET/POST, \`/volunteers\` POST + \`/volunteers/{ngo_id}\` GET, \`/donations\` GET/POST |"
+            echo "| Resultado APM | \`${APM_RESULT:-não concluído}\` |"
+            echo "| Ciclos APM | \`${ITERATIONS:-não executados}\` |"
+            echo "| Requisições APM | \`${HTTP_CALLS:-não executadas}\` |"
+            if [[ "${MODE:-}" == "chaos-self-healing" ]]; then
+              echo "| Deployment | \`${SERVICE:-não validado}\` |"
+              echo "| Self-healing | \`${RECOVERY_RESULT:-não concluído}\` |"
+              echo "| Run self-healing | \`${SELF_HEALING_RUN_ID:-não detectado}\` |"
+              echo "| MTTR | \`${RECOVERY_SECONDS:-não concluído}\` |"
+              echo "| Restauração confirmada | \`${FALLBACK_STATUS:-não executada}\` |"
+              echo "| Fallback necessário | \`${FALLBACK_USED:-não executado}\` |"
+            fi
+            echo "| TCP/6443 | \`${SECURITY_ACCESS:-não confirmado}\` |"
+            echo
+            echo "O endpoint externo é descoberto do LoadBalancer Traefik. Os testes POST criam registros de demonstração e não os removem."
+          } >> "${GITHUB_STEP_SUMMARY}"

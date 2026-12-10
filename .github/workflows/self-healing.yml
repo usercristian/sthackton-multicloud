@@ -1,4 +1,5 @@
 name: SolidaryTech Self-Healing
+run-name: Self-healing ${{ github.event.client_payload.service || github.event.inputs.service || 'unknown' }}
 
 on:
   repository_dispatch:
@@ -395,9 +396,16 @@ jobs:
             --namespace solidarytech \
             -o json)
           DESIRED_REPLICAS=$(jq -r '.spec.replicas // 1' <<<"${DEPLOYMENT_JSON}")
+          ZERO_REPLICAS_RECOVERY=false
           if [[ "${DESIRED_REPLICAS}" -lt 1 ]]; then
-            echo "O Deployment tem zero réplicas desejadas; rollout restart não o recuperaria." >&2
-            exit 1
+            DESIRED_REPLICAS=$(jq -r \
+              '.metadata.annotations["solidarytech.org/chaos-restore-replicas"] // empty' \
+              <<<"${DEPLOYMENT_JSON}")
+            if [[ ! "${DESIRED_REPLICAS}" =~ ^(10|[1-9])$ ]]; then
+              echo "O Deployment tem zero réplicas sem uma anotação de recuperação de chaos válida." >&2
+              exit 1
+            fi
+            ZERO_REPLICAS_RECOVERY=true
           fi
           {
             echo "## Estado antes do rollout"
@@ -409,16 +417,25 @@ jobs:
               --output wide
             echo '```'
             echo
-            echo "Réplicas desejadas antes do rollout: \`${DESIRED_REPLICAS}\`."
+            echo "Réplicas esperadas após a recuperação: \`${DESIRED_REPLICAS}\`."
+            echo "Recuperação de zero réplicas por anotação de chaos: \`${ZERO_REPLICAS_RECOVERY}\`."
             echo
           } >> "${GITHUB_STEP_SUMMARY}"
           echo "desired_replicas=${DESIRED_REPLICAS}" >> "${GITHUB_OUTPUT}"
+          echo "zero_replicas_recovery=${ZERO_REPLICAS_RECOVERY}" >> "${GITHUB_OUTPUT}"
 
       - name: Reiniciar Deployment e aguardar rollout
         env:
           SERVICE: ${{ steps.incident.outputs.service }}
+          DESIRED_REPLICAS: ${{ steps.before.outputs.desired_replicas }}
+          ZERO_REPLICAS_RECOVERY: ${{ steps.before.outputs.zero_replicas_recovery }}
         run: |
           set -euo pipefail
+          if [[ "${ZERO_REPLICAS_RECOVERY}" == "true" ]]; then
+            kubectl scale "deployment/${SERVICE}" \
+              --namespace solidarytech \
+              --replicas="${DESIRED_REPLICAS}"
+          fi
           kubectl rollout restart "deployment/${SERVICE}" \
             --namespace solidarytech
           kubectl rollout status "deployment/${SERVICE}" \
@@ -431,6 +448,7 @@ jobs:
           SERVICE: ${{ steps.incident.outputs.service }}
           STARTED_EPOCH: ${{ steps.incident.outputs.started_epoch }}
           DESIRED_REPLICAS: ${{ steps.before.outputs.desired_replicas }}
+          ZERO_REPLICAS_RECOVERY: ${{ steps.before.outputs.zero_replicas_recovery }}
         run: |
           set -euo pipefail
           DEPLOYMENT_JSON=$(kubectl get deployment "${SERVICE}" \
@@ -439,7 +457,8 @@ jobs:
           DESIRED=$(jq -r '.spec.replicas // 1' <<<"${DEPLOYMENT_JSON}")
           AVAILABLE=$(jq -r '.status.availableReplicas // 0' <<<"${DEPLOYMENT_JSON}")
           READY=$(jq -r '.status.readyReplicas // 0' <<<"${DEPLOYMENT_JSON}")
-          if [[ "${DESIRED}" -lt 1 || "${AVAILABLE}" -lt 1 ||
+          if [[ "${DESIRED}" -ne "${DESIRED_REPLICAS}" ||
+            "${DESIRED}" -lt 1 || "${AVAILABLE}" -lt 1 ||
             "${AVAILABLE}" -lt "${DESIRED}" || "${READY}" -lt "${DESIRED}" ]]; then
             echo "Réplicas insuficientes: desejadas=${DESIRED}, disponíveis=${AVAILABLE}, prontas=${READY}." >&2
             exit 1
@@ -476,6 +495,17 @@ jobs:
             echo "Endpoint interno /health não respondeu com status saudável." >&2
             cat "${RUNNER_TEMP}/self-healing-port-forward.log" >&2
             exit 1
+          fi
+          if [[ "${ZERO_REPLICAS_RECOVERY}" == "true" ]]; then
+            if kubectl get "deployment/${SERVICE}" \
+              --namespace solidarytech \
+              -o json | jq -e \
+                '.metadata.annotations["solidarytech.org/chaos-restore-replicas"] != null' \
+                >/dev/null; then
+              kubectl annotate "deployment/${SERVICE}" \
+                --namespace solidarytech \
+                "solidarytech.org/chaos-restore-replicas-"
+            fi
           fi
 
           POST_PODS=$(kubectl get pods \

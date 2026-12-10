@@ -2,6 +2,7 @@ import importlib
 import json
 import logging
 import sys
+from unittest.mock import Mock, patch
 
 import pytest
 from botocore.stub import ANY, Stubber
@@ -204,12 +205,33 @@ def test_export_path_logs_are_not_forwarded_to_otlp(memory_exporters):
         assert logging.getLogger(name).level == logging.WARNING
 
 
+def test_optional_dynamodb_endpoint_is_used(monkeypatch, memory_exporters):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_DYNAMODB_TABLE", "solidarytech-volunteers-test")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://dynamodb-local:8000")
+    sys.modules.pop("app", None)
+
+    with patch("boto3.resource") as resource:
+        resource.return_value.Table.return_value = Mock()
+        importlib.import_module("app")
+
+    resource.assert_called_once_with(
+        "dynamodb",
+        region_name="us-east-1",
+        endpoint_url="http://dynamodb-local:8000",
+    )
+    sys.modules.pop("app", None)
+
+
 @pytest.fixture
 def app_module(monkeypatch, memory_exporters, capsys):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setenv("AWS_DYNAMODB_TABLE", "solidarytech-volunteers-test")
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test")
     sys.modules.pop("app", None)
     module = importlib.import_module("app")
@@ -248,6 +270,12 @@ def test_aws_credentials_and_payload_are_not_leaked(app_module, memory_exporters
         "/volunteers", json={"name": "Ana", "email": VOLUNTEER_EMAIL, "ngo_id": 1}
     )
     assert response.status_code == 201
+    created = response.get_json()
+    assert created["name"] == "Ana"
+    assert created["email"] == VOLUNTEER_EMAIL
+    assert created["ngo_id"] == 1
+    assert created["volunteer_id"]
+    assert created["registered_at"]
     logging.getLogger("volunteer.test").info("after request")
     telemetry._tracer_provider.force_flush()
     telemetry._logger_provider.force_flush()
@@ -278,3 +306,32 @@ def test_aws_credentials_and_payload_are_not_leaked(app_module, memory_exporters
         )
         for secret in (ACCESS_KEY, SECRET_KEY):
             assert secret not in serialized
+
+
+def test_get_volunteers_returns_dynamodb_items(app_module):
+        app_module.stubber.add_response(
+            "scan",
+            {
+                "Items": [
+                    {
+                        "volunteer_id": {"S": "volunteer-1"},
+                        "name": {"S": "Ana"},
+                        "email": {"S": VOLUNTEER_EMAIL},
+                        "ngo_id": {"N": "1"},
+                        "registered_at": {"S": "1700000000"},
+                    }
+                ],
+                "Count": 1,
+                "ScannedCount": 1,
+            },
+            {"TableName": ANY, "FilterExpression": ANY},
+        )
+
+        response = app_module.app.test_client().get("/volunteers/1")
+
+        assert response.status_code == 200
+        volunteers = response.get_json()
+        assert len(volunteers) == 1
+        assert volunteers[0]["volunteer_id"] == "volunteer-1"
+        assert volunteers[0]["name"] == "Ana"
+        assert volunteers[0]["email"] == VOLUNTEER_EMAIL

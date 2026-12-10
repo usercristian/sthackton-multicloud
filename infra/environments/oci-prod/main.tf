@@ -22,14 +22,14 @@ module "oke" {
   vcn_id                    = module.network.vcn_id
   public_lb_subnet_id       = module.network.public_lb_subnet_id
   private_oke_subnet_id     = module.network.private_oke_subnet_id
-  node_shape                = var.oke_node_shape
+  worker_shape              = var.worker_shape
   enable_x86_fallback       = var.enable_x86_fallback
   fallback_worker_shape     = var.fallback_worker_shape
   fallback_worker_ocpus     = var.fallback_worker_ocpus
   fallback_worker_memory_gb = var.fallback_worker_memory_gb
   node_count                = var.oke_node_count
-  node_ocpus                = var.oke_node_ocpus
-  node_memory_in_gbs        = var.oke_node_memory_in_gbs
+  worker_ocpus              = var.worker_ocpus
+  worker_memory_gb          = var.worker_memory_gb
   fault_domains             = var.oke_fault_domains
   tags                      = local.finops_tags
 }

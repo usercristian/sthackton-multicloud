@@ -1,9 +1,18 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -33,5 +42,209 @@ func TestHealthIsNotTracedButDonationsIs(t *testing.T) {
 	}
 	if name := spans[0].Name(); name != "PUT /donations" {
 		t.Fatalf("unexpected span name %q", name)
+	}
+}
+
+type unitTestDonationStore struct {
+	mu        sync.Mutex
+	nextID    int64
+	donations []Donation
+}
+
+func (s *unitTestDonationStore) insert(args []driver.NamedValue) (driver.Rows, error) {
+	if len(args) != 4 {
+		return nil, errors.New("unexpected donation insert arguments")
+	}
+	ngoID, ok := args[0].Value.(int64)
+	if !ok {
+		return nil, errors.New("ngo_id is not an integer")
+	}
+	amount, ok := args[1].Value.(float64)
+	if !ok {
+		return nil, errors.New("amount is not a float")
+	}
+	donorName, ok := args[2].Value.(string)
+	if !ok {
+		return nil, errors.New("donor_name is not a string")
+	}
+	status, ok := args[3].Value.(string)
+	if !ok {
+		return nil, errors.New("status is not a string")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	createdAt := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	donation := Donation{
+		ID:        int(s.nextID),
+		NgoID:     int(ngoID),
+		Amount:    amount,
+		DonorName: donorName,
+		Status:    status,
+		CreatedAt: createdAt,
+	}
+	s.donations = append(s.donations, donation)
+	return &unitTestRows{
+		columns: []string{"id", "created_at"},
+		values:  [][]driver.Value{{s.nextID, createdAt}},
+	}, nil
+}
+
+func (s *unitTestDonationStore) list() driver.Rows {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	values := make([][]driver.Value, 0, len(s.donations))
+	for index := len(s.donations) - 1; index >= 0; index-- {
+		donation := s.donations[index]
+		values = append(values, []driver.Value{
+			int64(donation.ID),
+			int64(donation.NgoID),
+			donation.Amount,
+			donation.DonorName,
+			donation.Status,
+			donation.CreatedAt,
+		})
+	}
+	return &unitTestRows{
+		columns: []string{"id", "ngo_id", "amount", "donor_name", "status", "created_at"},
+		values:  values,
+	}
+}
+
+type unitTestConnector struct {
+	store *unitTestDonationStore
+}
+
+func (c unitTestConnector) Connect(context.Context) (driver.Conn, error) {
+	return unitTestConnection{store: c.store}, nil
+}
+
+func (c unitTestConnector) Driver() driver.Driver {
+	return unitTestDriver{store: c.store}
+}
+
+type unitTestDriver struct {
+	store *unitTestDonationStore
+}
+
+func (d unitTestDriver) Open(string) (driver.Conn, error) {
+	return unitTestConnection{store: d.store}, nil
+}
+
+type unitTestConnection struct {
+	store *unitTestDonationStore
+}
+
+func (unitTestConnection) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected prepared statement")
+}
+
+func (unitTestConnection) Close() error {
+	return nil
+}
+
+func (unitTestConnection) Begin() (driver.Tx, error) {
+	return nil, errors.New("unexpected transaction")
+}
+
+func (c unitTestConnection) QueryContext(
+	_ context.Context,
+	query string,
+	args []driver.NamedValue,
+) (driver.Rows, error) {
+	switch {
+	case strings.HasPrefix(query, "INSERT INTO donations"):
+		return c.store.insert(args)
+	case strings.HasPrefix(query, "SELECT id, ngo_id, amount, donor_name, status, created_at"):
+		return c.store.list(), nil
+	default:
+		return nil, errors.New("unexpected query")
+	}
+}
+
+type unitTestRows struct {
+	columns []string
+	values  [][]driver.Value
+	index   int
+}
+
+func (r *unitTestRows) Columns() []string {
+	return r.columns
+}
+
+func (r *unitTestRows) Close() error {
+	return nil
+}
+
+func (r *unitTestRows) Next(destination []driver.Value) error {
+	if r.index >= len(r.values) {
+		return io.EOF
+	}
+	copy(destination, r.values[r.index])
+	r.index++
+	return nil
+}
+
+func newUnitTestHandler(t *testing.T) http.Handler {
+	t.Helper()
+	db := sql.OpenDB(unitTestConnector{store: &unitTestDonationStore{}})
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	return newHandler(&App{DB: db})
+}
+
+func TestHealthHandler(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	newUnitTestHandler(t).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, recorder.Code)
+	}
+	var response map[string]string
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode health response: %v", err)
+	}
+	if response["status"] != "ok" || response["service"] != "donation-service" {
+		t.Fatalf("unexpected health response: %#v", response)
+	}
+}
+
+func TestCreateAndListDonations(t *testing.T) {
+	handler := newUnitTestHandler(t)
+	payload := `{"ngo_id":7,"amount":12.5,"donor_name":"Local Donor"}`
+	createRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(
+		createRecorder,
+		httptest.NewRequest(http.MethodPost, "/donations", strings.NewReader(payload)),
+	)
+
+	if createRecorder.Code != http.StatusCreated {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusCreated, createRecorder.Code, createRecorder.Body.String())
+	}
+	var created Donation
+	if err := json.Unmarshal(createRecorder.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created donation: %v", err)
+	}
+	if created.ID != 1 || created.NgoID != 7 || created.Amount != 12.5 ||
+		created.DonorName != "Local Donor" || created.Status != "APPROVED" {
+		t.Fatalf("unexpected created donation: %#v", created)
+	}
+
+	listRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(listRecorder, httptest.NewRequest(http.MethodGet, "/donations", nil))
+	if listRecorder.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, listRecorder.Code)
+	}
+	var donations []Donation
+	if err := json.Unmarshal(listRecorder.Body.Bytes(), &donations); err != nil {
+		t.Fatalf("decode donations: %v", err)
+	}
+	if len(donations) != 1 || donations[0] != created {
+		t.Fatalf("unexpected donation list: %#v", donations)
 	}
 }

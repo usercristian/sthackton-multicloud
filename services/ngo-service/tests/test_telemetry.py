@@ -2,6 +2,7 @@ import importlib
 import json
 import logging
 import sys
+from unittest.mock import MagicMock
 
 import psycopg2.pool
 import pytest
@@ -284,6 +285,68 @@ def test_health_is_not_traced_but_ngos_is(app_module, memory_exporters):
     assert "/ngos" in routes
     assert "/health" not in routes
     assert all("/health" not in str(span.attributes.get("http.target", "")) for span in spans)
+
+
+def test_create_ngo_uses_database_pool_and_returns_created_record(app_module, monkeypatch):
+    record = {
+        "id": 42,
+        "name": "Local NGO",
+        "email": "ngo-test@example.test",
+        "cause": "Education",
+        "city": "Sao Paulo",
+    }
+    cursor = MagicMock()
+    cursor.fetchone.return_value = record
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    pool = MagicMock()
+    pool.getconn.return_value = connection
+    monkeypatch.setattr(app_module, "pool", pool)
+
+    response = app_module.app.test_client().post(
+        "/ngos",
+        json={
+            "name": "Local NGO",
+            "email": "ngo-test@example.test",
+            "cause": "Education",
+            "city": "Sao Paulo",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.get_json() == record
+    cursor.execute.assert_called_once_with(
+        "INSERT INTO ngos (name, email, cause, city) VALUES (%s, %s, %s, %s) RETURNING *",
+        ("Local NGO", "ngo-test@example.test", "Education", "Sao Paulo"),
+    )
+    connection.commit.assert_called_once()
+    pool.putconn.assert_called_once_with(connection)
+
+
+def test_list_ngos_returns_database_records(app_module, monkeypatch):
+    records = [
+        {
+            "id": 42,
+            "name": "Local NGO",
+            "email": "ngo-test@example.test",
+            "cause": "Education",
+            "city": "Sao Paulo",
+        }
+    ]
+    cursor = MagicMock()
+    cursor.fetchall.return_value = records
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    pool = MagicMock()
+    pool.getconn.return_value = connection
+    monkeypatch.setattr(app_module, "pool", pool)
+
+    response = app_module.app.test_client().get("/ngos")
+
+    assert response.status_code == 200
+    assert response.get_json() == records
+    cursor.execute.assert_called_once_with("SELECT * FROM ngos ORDER BY id DESC")
+    pool.putconn.assert_called_once_with(connection)
 
 
 def test_database_credentials_are_not_leaked(app_module, memory_exporters, capsys):

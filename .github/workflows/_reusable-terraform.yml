@@ -8,10 +8,15 @@ on:
         required: true
         type: string
       enable_x86_fallback:
-        description: "Ativa explicitamente o Worker Node x86 sob demanda"
+        description: "Compatibilidade: permite o fallback pago no ciclo automático"
         required: false
         type: boolean
         default: false
+      allow_paid_fallback:
+        description: "Permite tentar shapes sob demanda após esgotar as opções Always Free"
+        required: false
+        type: boolean
+        default: true
       working_directory:
         description: "Diretório do ambiente Terraform"
         required: true
@@ -192,6 +197,8 @@ jobs:
         id: plan
         if: inputs.action == 'plan' || inputs.action == 'apply'
         working-directory: ${{ inputs.working_directory }}
+        env:
+          ACTION: ${{ inputs.action }}
         run: |
           export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
           export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
@@ -202,13 +209,20 @@ jobs:
           export TF_VAR_db_secret_id="${{ steps.secrets_preflight.outputs.secret_id || steps.secrets_preflight_pr.outputs.secret_id }}"
 
           terraform validate
-          terraform plan -input=false -out=tfplan
+          if [[ "$ACTION" == "plan" ]]; then
+            terraform plan -input=false -out=tfplan
+          fi
 
       - name: Terraform Apply
         id: apply
         if: inputs.action == 'apply' && github.event_name != 'pull_request'
         working-directory: ${{ inputs.working_directory }}
+        env:
+          ALLOW_PAID_FALLBACK: ${{ inputs.allow_paid_fallback || inputs.enable_x86_fallback }}
         run: |
+          set -euo pipefail
+          set +x
+
           export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
           export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
           export OCI_TENANCY_OCID="$OCI_CLI_TENANCY"
@@ -217,11 +231,123 @@ jobs:
           export OCI_REGION="$OCI_CLI_REGION"
           export TF_VAR_db_secret_id="${{ steps.secrets_preflight.outputs.secret_id }}"
 
-          terraform apply -input=false -auto-approve tfplan
-          echo "### Outputs Provisionados" >> /tmp/tf_outputs.md
-          echo '```json' >> /tmp/tf_outputs.md
-          terraform output -json >> /tmp/tf_outputs.md
-          echo '```' >> /tmp/tf_outputs.md
+          printf "| Shape | OCPUs | Memória | Classe | Resultado |\n|---|---:|---:|---|---|\n" > /tmp/tf_apply_attempts.md
+          candidate_shapes=(
+            "VM.Standard.A1.Flex"
+            "VM.Standard.A1.Flex"
+            "VM.Standard.E4.Flex"
+            "VM.Standard.E3.Flex"
+            "VM.Standard3.Flex"
+          )
+          candidate_ocpus=(2 1 2 2 2)
+          candidate_memory_gb=(12 8 12 12 12)
+          candidate_cost_modes=(always-free always-free ondemand ondemand ondemand)
+          winner=false
+          paid_candidates_skipped=false
+
+          for index in "${!candidate_shapes[@]}"; do
+            shape="${candidate_shapes[$index]}"
+            ocpus="${candidate_ocpus[$index]}"
+            memory_gb="${candidate_memory_gb[$index]}"
+            cost_mode="${candidate_cost_modes[$index]}"
+
+            if [[ "$cost_mode" == "ondemand" && "${ALLOW_PAID_FALLBACK,,}" != "true" ]]; then
+              paid_candidates_skipped=true
+              break
+            fi
+
+            echo "Tentando ${shape} (${ocpus} OCPU(s), ${memory_gb} GB, ${cost_mode})."
+            set +e
+            TF_VAR_enable_x86_fallback=false \
+              TF_VAR_worker_shape="$shape" \
+              TF_VAR_worker_ocpus="$ocpus" \
+              TF_VAR_worker_memory_gb="$memory_gb" \
+              terraform apply -auto-approve -input=false 2>&1 | tee /tmp/tf_apply.log
+            pipeline_status=("${PIPESTATUS[@]}")
+            set -e
+            apply_status="${pipeline_status[0]}"
+            tee_status="${pipeline_status[1]}"
+
+            if [[ "$apply_status" -eq 0 ]]; then
+              image_source_name="$(terraform output -raw oke_node_image_source_name)"
+              printf "| `%s` | %s | %s GB | %s | sucesso |\n" \
+                "$shape" "$ocpus" "$memory_gb" "$cost_mode" >> /tmp/tf_apply_attempts.md
+              {
+                echo "### Worker Node selecionado"
+                echo ""
+                echo "- Shape: \`$shape\`"
+                echo "- OCPUs: \`$ocpus\`"
+                echo "- Memória: \`${memory_gb} GB\`"
+                echo "- Imagem OKE: \`$image_source_name\`"
+                if [[ "$tee_status" -ne 0 ]]; then
+                  echo "- Aviso: \`tee\` terminou com código \`$tee_status\`; o Terraform apply concluiu com sucesso."
+                fi
+                if [[ "$cost_mode" == "ondemand" ]]; then
+                  echo ""
+                  echo "> Aviso FinOps: o shape selecionado é sob demanda e pode gerar custos. Destrua o ambiente após a demonstração."
+                fi
+                echo ""
+              } > /tmp/tf_outputs.md
+
+              echo "### Outputs Provisionados" >> /tmp/tf_outputs.md
+              echo '```json' >> /tmp/tf_outputs.md
+              terraform output -json >> /tmp/tf_outputs.md
+              echo '```' >> /tmp/tf_outputs.md
+              winner=true
+              break
+            fi
+
+            if capacity_reason="$(awk '
+              function finish() {
+                if (in_error && has_capacity && has_node_pool && !found) {
+                  print capacity_line
+                  found = 1
+                }
+              }
+              /Error:/ {
+                finish()
+                in_error = 1
+                has_capacity = 0
+                has_node_pool = 0
+                capacity_line = ""
+                next
+              }
+              in_error && /Out of host capacity|LimitExceeded/ {
+                has_capacity = 1
+                capacity_line = $0
+              }
+              in_error && /with .*oci_containerengine_node_pool\.arm64_pool/ {
+                has_node_pool = 1
+              }
+              END {
+                finish()
+                if (!found) {
+                  exit 1
+                }
+              }
+            ' /tmp/tf_apply.log)"; then
+              reason="$(printf '%s' "$capacity_reason" | sed 's/^[[:space:]]*//' | tr '|' '/' | cut -c1-400)"
+              printf "| `%s` | %s | %s GB | %s | capacidade/cota: %s |\n" \
+                "$shape" "$ocpus" "$memory_gb" "$cost_mode" "$reason" >> /tmp/tf_apply_attempts.md
+              echo "Falha de capacidade/cota no node_pool; limpando o estado do pool antes da próxima tentativa."
+              terraform taint module.oke.oci_containerengine_node_pool.arm64_pool || true
+              continue
+            fi
+
+            reason="$(grep -E 'Error:|Service error:' /tmp/tf_apply.log | tail -n 1 | sed 's/^[[:space:]]*//' | tr '|' '/' | cut -c1-400 || true)"
+            printf "| `%s` | %s | %s GB | %s | erro não retentável: %s |\n" \
+              "$shape" "$ocpus" "$memory_gb" "$cost_mode" "$reason" >> /tmp/tf_apply_attempts.md
+            echo "Terraform apply falhou com erro não relacionado a capacidade/cota (exit ${apply_status}); interrompendo." >&2
+            exit 1
+          done
+
+          if [[ "$winner" != "true" ]]; then
+            if [[ "$paid_candidates_skipped" == "true" ]]; then
+              echo "Candidatos sob demanda não tentados: allow_paid_fallback=false." >> /tmp/tf_apply_attempts.md
+            fi
+            echo "Nenhum candidato de Worker Node foi provisionado com sucesso." >&2
+            exit 1
+          fi
 
       - name: Setup Helm para remoção do Ingress
         if: inputs.action == 'destroy' && github.event_name != 'pull_request'
@@ -559,19 +685,19 @@ jobs:
             echo "| Preflight & State Bucket | \`${{ steps.preflight.outcome == 'success' && steps.preflight.outcome || steps.preflight_pr.outcome }}\` |"
             echo "| Preflight & OCI Vault Secrets | \`${{ steps.secrets_preflight.outcome == 'success' && steps.secrets_preflight.outcome || steps.secrets_preflight_pr.outcome }}\` |"
             echo "| Terraform Init | \`${{ steps.init.outcome }}\` |"
-            echo "| Terraform Validate & Plan | \`${{ steps.plan.outcome }}\` |"
+            echo "| Terraform Validate / Plan | \`${{ steps.plan.outcome }}\` |"
             echo "| Terraform Apply | \`${{ steps.apply.outcome }}\` |"
             echo "| Terraform Destroy | \`${{ steps.destroy.outcome }}\` |"
             echo ""
+            if [[ -f /tmp/tf_apply_attempts.md ]]; then
+              cat /tmp/tf_apply_attempts.md
+              echo ""
+            fi
             echo "- **Diretório:** \`${{ inputs.working_directory }}\`"
             echo "- **Bucket State:** \`${{ steps.preflight.outputs.bucket || steps.preflight_pr.outputs.bucket }}\` (Namespace: \`${{ steps.preflight.outputs.namespace || steps.preflight_pr.outputs.namespace }}\`)"
             echo "- **Vault Secret ID:** \`${{ steps.secrets_preflight.outputs.secret_id || steps.secrets_preflight_pr.outputs.secret_id }}\`"
             echo "- **Arquivo State:** \`${{ inputs.state_key }}\`"
             echo ""
-            if [[ "${{ inputs.enable_x86_fallback }}" == "true" ]]; then
-              echo "> **Aviso FinOps:** o fallback x86 (E3/E4 Flex) é sob demanda e pode gerar custos. Destrua o ambiente após o uso."
-              echo ""
-            fi
             if [[ -f /tmp/tf_outputs.md ]]; then
               cat /tmp/tf_outputs.md
             fi
@@ -579,4 +705,4 @@ jobs:
 
       - name: Limpar chave privada temporária do runner
         if: always()
-        run: rm -f ~/.oci/oci_api_key.pem ~/.kube/config /tmp/tf_outputs.md
+        run: rm -f ~/.oci/oci_api_key.pem ~/.kube/config /tmp/tf_outputs.md /tmp/tf_apply.log /tmp/tf_apply_attempts.md

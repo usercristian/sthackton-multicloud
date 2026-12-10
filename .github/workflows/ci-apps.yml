@@ -7,16 +7,28 @@ on:
       - "services/donation-service/**"
       - "services/ngo-service/**"
       - "services/volunteer-service/**"
-      - ".github/workflows/ci-apps.yml"
-      - ".github/workflows/_reusable-ci-devsecops.yml"
+      - ".github/workflows/**"
+      - "docker-compose.yml"
+      - ".env.example"
+      - "scripts/dev-local.sh"
+      - "infra/local/**"
+      - "infra/**/*.sh"
+      - "k8s/base/**"
+      - "k8s/overlays/oci-prod/**"
   pull_request:
     branches: ["master"]
     paths:
       - "services/donation-service/**"
       - "services/ngo-service/**"
       - "services/volunteer-service/**"
-      - ".github/workflows/ci-apps.yml"
-      - ".github/workflows/_reusable-ci-devsecops.yml"
+      - ".github/workflows/**"
+      - "docker-compose.yml"
+      - ".env.example"
+      - "scripts/dev-local.sh"
+      - "infra/local/**"
+      - "infra/**/*.sh"
+      - "k8s/base/**"
+      - "k8s/overlays/oci-prod/**"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +36,78 @@ permissions:
   pull-requests: read
 
 jobs:
+  unit-and-static-validation:
+    name: Unit tests and static validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/donation-service/go.mod
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependências Python
+        run: |
+          python -m pip install --disable-pip-version-check \
+            -r services/ngo-service/requirements.txt \
+            -r services/volunteer-service/requirements.txt \
+            pytest
+
+      - name: Testes unitários Python
+        run: |
+          python -m pytest services/ngo-service/tests -v
+          python -m pytest services/volunteer-service/tests -v
+
+      - name: Testes Go com detector de race
+        working-directory: services/donation-service
+        run: go test -race -v ./...
+
+      - name: Validar sintaxe dos scripts shell
+        run: find infra scripts -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
+
+      - name: Validar configuração do Docker Compose
+        run: docker compose --env-file .env.example config -q
+
+      - name: Instalar Kustomize
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          go install sigs.k8s.io/kustomize/kustomize/v5@v5.6.0
+
+      - name: Validar overlay OCI de produção
+        run: kustomize build k8s/overlays/oci-prod --load-restrictor LoadRestrictionsNone >/dev/null
+
+  local-compose-integration:
+    name: Local Docker Compose integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Criar configuração local de teste
+        run: cp .env.example .env
+
+      - name: Subir serviços locais
+        run: ./scripts/dev-local.sh up
+
+      - name: Executar smoke test integrado
+        run: ./scripts/dev-local.sh smoke-test
+
+      - name: Exibir logs em caso de falha
+        if: failure()
+        run: ./scripts/dev-local.sh logs
+
+      - name: Parar serviços e remover volumes de teste
+        if: always()
+        run: ./scripts/dev-local.sh reset
+
   detect-changes:
     name: Scope Discovery
     runs-on: ubuntu-latest
@@ -65,7 +149,7 @@ jobs:
 
   donation-service:
     name: donation-service
-    needs: [detect-changes]
+    needs: [detect-changes, unit-and-static-validation, local-compose-integration]
     if: needs.detect-changes.outputs.donation == 'true'
     uses: ./.github/workflows/_reusable-ci-devsecops.yml
     with:
@@ -82,7 +166,7 @@ jobs:
 
   ngo-service:
     name: ngo-service
-    needs: [detect-changes]
+    needs: [detect-changes, unit-and-static-validation, local-compose-integration]
     if: needs.detect-changes.outputs.ngo == 'true'
     uses: ./.github/workflows/_reusable-ci-devsecops.yml
     with:
@@ -99,7 +183,7 @@ jobs:
 
   volunteer-service:
     name: volunteer-service
-    needs: [detect-changes]
+    needs: [detect-changes, unit-and-static-validation, local-compose-integration]
     if: needs.detect-changes.outputs.volunteer == 'true'
     uses: ./.github/workflows/_reusable-ci-devsecops.yml
     with:
@@ -124,6 +208,8 @@ jobs:
       contents: write
     needs:
       - detect-changes
+      - unit-and-static-validation
+      - local-compose-integration
       - donation-service
       - ngo-service
       - volunteer-service
@@ -132,6 +218,8 @@ jobs:
         always() &&
         ((github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch') &&
         needs.detect-changes.result == 'success' &&
+        needs['unit-and-static-validation'].result == 'success' &&
+        needs['local-compose-integration'].result == 'success' &&
         (needs['donation-service'].result == 'success' || needs['donation-service'].result == 'skipped') &&
         (needs['ngo-service'].result == 'success' || needs['ngo-service'].result == 'skipped') &&
         (needs['volunteer-service'].result == 'success' || needs['volunteer-service'].result == 'skipped')

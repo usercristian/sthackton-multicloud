@@ -31,7 +31,7 @@ flowchart TB
             end
 
             subgraph PrivNet["Subnet Privada"]
-                subgraph OKE["OKE Cluster (A1 ARM64 Always Free; E3/E4 x86 fallback)"]
+                subgraph OKE["OKE Cluster (A1 ARM64 Always Free; fallback automático E4/E3/Standard3)"]
                     Traefik["Traefik Proxy<br/>ns: traefik"]
                     Argo["ArgoCD<br/>ns: argocd (/argocd)"]
 
@@ -77,7 +77,7 @@ mindmap
   root((SolidaryTech OCI))
     OKE Cluster
       Control Plane Gerenciado
-      Node Pool ARM64 A1.Flex; fallback x86 E3/E4 Flex
+      Node Pool A1/A2 ARM64; fallback x86 E4/E3/Standard3 Flex
       Runtime CRI-O Enforcing
     OCIR Registry
       Endpoint gru.ocir.io
@@ -101,7 +101,7 @@ mindmap
 
 | Domínio | Recurso | Identificador / Endpoint | Função |
 | --- | --- | --- | --- |
-| **OKE** | Cluster Kubernetes | `solidarytech-oke-cluster` | Nós `VM.Standard.A1.Flex` ARM64 por padrão; fallback x86 `E3/E4.Flex` sob demanda |
+| **OKE** | Cluster Kubernetes | `solidarytech-oke-cluster` | Nós `VM.Standard.A1.Flex` ARM64 por padrão; fallback x86 `E4/E3/Standard3.Flex` sob demanda |
 | **OCIR** | Container Registry | `gru.ocir.io/<namespace>/solidarytech/*` | Armazenamento privado de imagens multi-arch (`linux/arm64`, `linux/amd64`) com tag `FULL_SHA` |
 | **ArgoCD** | GitOps Controller | `solidarytech-oci-prod` (`/argocd`) | Reconciliação contínua entre `k8s/overlays/oci-prod` e o cluster |
 | **Ingress** | Traefik + OCI LB | Subnet Pública (`:80`) | Ponto único de entrada HTTP para APIs e interface web do ArgoCD |
@@ -201,12 +201,24 @@ stateDiagram-v2
 | **Hardening Pods** | `allowPrivilegeEscalation: false` e `capabilities.drop: ["ALL"]` no `db-init` | `k8s/base/db-init-job.yaml` |
 | **FinOps & Estado** | Vault e OCIR desacoplados do `terraform destroy` (`removed { destroy = false }`) | `infra/environments/oci-prod/` |
 
-## 7. Capacidade dos Worker Nodes e fallback x86
+## 7. Capacidade dos Worker Nodes e fallback automático
 
-O Node Pool usa `VM.Standard.A1.Flex` como primeira opção ARM64, com imagem OKE `aarch64`. Na região `sa-saopaulo-1`, a disponibilidade de capacidade A1 pode variar; a OCI pode retornar `Out of host capacity` ao criar os workers mesmo quando a configuração do Terraform é válida.
+O Node Pool usa `VM.Standard.A1.Flex`, 2 OCPUs e 12 GB de RAM como padrão Always Free, com imagem OKE `aarch64`. A OCI pode retornar `Out of host capacity` ou `LimitExceeded` ao criar o pool, mesmo quando a configuração Terraform é válida.
 
-Após essa falha, o fallback é uma decisão manual: execute novamente `infra-oci-lifecycle.yml` com `action=apply` e `enable_x86_fallback=true`. O padrão usa `VM.Standard.E3.Flex`, 2 OCPUs e 12 GB de RAM; `VM.Standard.E4.Flex` também é homologado. Terraform seleciona a imagem OKE x86 (`x86_64`) de acordo com o shape efetivo e identifica o pool com a tag FinOps `CapacityMode=fallback-x86-ondemand`. O valor padrão de `enable_x86_fallback` permanece `false`; não há retry automático após um erro de capacidade.
+No `workflow_dispatch` de `infra-oci-lifecycle.yml`, `action=apply` executa `terraform apply -auto-approve -input=false` nesta ordem de custo:
 
-O A1 é a opção Always Free, sujeito aos limites e à disponibilidade do serviço. E3/E4 Flex são shapes x86 sob demanda, não cobertos pela opção Always Free; o uso pode gerar cobrança conforme shape, região e duração. Confira os preços vigentes da OCI antes de ativar o fallback e destrua o ambiente quando não estiver em uso.
+| Ordem | Shape | OCPUs | Memória | Classe |
+|---:|---|---:|---:|---|
+| 1 | `VM.Standard.A1.Flex` | 2 | 12 GB | Always Free |
+| 2 | `VM.Standard.A1.Flex` | 1 | 8 GB | Always Free |
+| 3 | `VM.Standard.E4.Flex` | 2 | 12 GB | Sob demanda |
+| 4 | `VM.Standard.E3.Flex` | 2 | 12 GB | Sob demanda |
+| 5 | `VM.Standard3.Flex` | 2 | 12 GB | Sob demanda |
 
-Para voltar ao A1 quando houver capacidade, execute o workflow com `enable_x86_fallback=false`. A troca de arquitetura exige recriação do Node Pool e pode causar indisponibilidade dos workloads durante a transição. O bootstrap aceita workers `arm64` e `amd64`, os manifests de observabilidade não restringem esses dois tipos de nó e as imagens dos microsserviços são publicadas para ambas as arquiteturas.
+Para cada candidato, o próprio `terraform apply` calcula e aplica o plano usando `worker_shape`, `worker_ocpus` e `worker_memory_gb`; não há um `terraform plan` congelado antes da fila. Somente um erro `Out of host capacity` ou `LimitExceeded` associado ao recurso `node_pool` permite avançar. Antes da tentativa seguinte, o workflow tenta marcar o Node Pool como tainted para que ele seja recriado, sem marcar VCN, subnets, Control Plane, Vault ou OCIR. Erros de autenticação, rede, validação ou qualquer outro tipo interrompem o job imediatamente. Se toda a fila aplicável falhar, o resumo do job lista cada candidato e a mensagem de capacidade/cota retornada.
+
+`allow_paid_fallback` é booleano e tem padrão `true`. Assim, uma execução manual `apply` pode prosseguir automaticamente para E4, E3 e Standard3 depois das duas tentativas A1, gerando custos conforme região, consumo e duração. Defina `allow_paid_fallback=false` para limitar a fila às duas opções Always Free; se ambas falharem, o workflow termina sem tentar os shapes pagos. A opção legada `enable_x86_fallback` continua aceita como compatibilidade para permitir os candidatos pagos.
+
+O módulo seleciona imagem Oracle Linux 8 pelo shape e arquitetura: `aarch64` para A1/A2, e não-`aarch64` nem `GPU` para E3/E4/Standard3. A tag `CapacityMode` é `always-free-arm64` para A1 e `ondemand-fallback` para os demais. O resumo do workflow registra shape, sizing, imagem e aviso FinOps quando um candidato pago vence.
+
+Depois da demonstração, para retornar ao Always Free, execute `action=apply` com `allow_paid_fallback=false`; o workflow tentará somente A1 2/12 e A1 1/8 e falhará sem ampliar para shapes pagos se não houver capacidade. Para remover o ambiente, execute `action=destroy` no mesmo workflow. A substituição do Node Pool pode interromper os workloads durante a transição. O bootstrap aceita workers `arm64` e `amd64`, os manifests de observabilidade não restringem essas arquiteturas e as imagens dos microsserviços são publicadas para ambas.

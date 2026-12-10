@@ -1,0 +1,156 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-solidarytech_local}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_password}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/local/postgres/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+      - ./services/ngo-service/db/init.sql:/docker-init/ngo-init.sql:ro
+      - ./services/donation-service/db/init.sql:/docker-init/donation-init.sql:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d postgres
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - solidarytech-net
+
+  dynamodb-local:
+    image: amazon/dynamodb-local:latest
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/home/dynamodblocal/data"]
+    ports:
+      - "127.0.0.1:${DYNAMODB_HOST_PORT:-8000}:8000"
+    volumes:
+      - dynamodb_data:/home/dynamodblocal/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -S -O /dev/null http://127.0.0.1:8000/ 2>&1 | grep -q 'HTTP/'
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - solidarytech-net
+
+  dynamodb-init:
+    image: amazon/aws-cli:latest
+    restart: "no"
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-local}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-local}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_DYNAMODB_TABLE: ${AWS_DYNAMODB_TABLE:-solidarytech-volunteers}
+      AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL:-http://dynamodb-local:8000}
+    entrypoint: ["/bin/sh", "/infra/local/dynamodb/init-tables.sh"]
+    volumes:
+      - ./infra/local/dynamodb/init-tables.sh:/infra/local/dynamodb/init-tables.sh:ro
+    depends_on:
+      dynamodb-local:
+        condition: service_healthy
+    networks:
+      - solidarytech-net
+
+  ngo-service:
+    build:
+      context: ./services/ngo-service
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-solidarytech_local}:${POSTGRES_PASSWORD:-local_dev_password}@postgres:5432/ngos
+      PORT: "8081"
+      OTEL_SDK_DISABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    ports:
+      - "127.0.0.1:${NGO_HTTP_PORT:-8080}:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=2)
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      - solidarytech-net
+
+  volunteer-service:
+    build:
+      context: ./services/volunteer-service
+      dockerfile: Dockerfile
+    environment:
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_DYNAMODB_TABLE: ${AWS_DYNAMODB_TABLE:-solidarytech-volunteers}
+      AWS_ENDPOINT_URL: ${AWS_ENDPOINT_URL:-http://dynamodb-local:8000}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-local}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-local}
+      PORT: "8083"
+      OTEL_SDK_DISABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    ports:
+      - "127.0.0.1:${VOLUNTEER_HTTP_PORT:-8081}:8083"
+    depends_on:
+      dynamodb-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=2)
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      - solidarytech-net
+
+  donation-service:
+    build:
+      context: ./services/donation-service
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-solidarytech_local}:${POSTGRES_PASSWORD:-local_dev_password}@postgres:5432/donations
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_SQS_URL: ${AWS_SQS_URL:-}
+      PORT: "8082"
+      OTEL_SDK_DISABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    ports:
+      - "127.0.0.1:${DONATION_HTTP_PORT:-8082}:8082"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://127.0.0.1:8082/health
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      - solidarytech-net
+
+volumes:
+  postgres_data:
+    name: postgres_data
+  dynamodb_data:
+    name: dynamodb_data
+
+networks:
+  solidarytech-net:
+    name: solidarytech-net
+    driver: bridge

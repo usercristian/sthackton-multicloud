@@ -19,9 +19,14 @@ on:
           - apply
           - destroy
       enable_x86_fallback:
-        description: "Ativar Worker Node x86 sob demanda (pode gerar custos)"
+        description: "Compatibilidade: permitir o fallback pago no ciclo automático"
         required: false
         default: false
+        type: boolean
+      allow_paid_fallback:
+        description: "Permitir shapes sob demanda após tentar as opções Always Free"
+        required: false
+        default: true
         type: boolean
 
 concurrency:
@@ -34,6 +39,7 @@ jobs:
     with:
       action: ${{ github.event_name == 'pull_request' && 'plan' || inputs.action }}
       enable_x86_fallback: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_x86_fallback || false }}
+      allow_paid_fallback: ${{ github.event_name != 'workflow_dispatch' || inputs.allow_paid_fallback }}
       working_directory: "infra/environments/oci-prod"
       oci_region: "sa-saopaulo-1"
       state_bucket: "solidarytech-tfstate-prod"
