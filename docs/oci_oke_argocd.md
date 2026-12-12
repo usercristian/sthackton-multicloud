@@ -1,10 +1,10 @@
-# SolidaryTech — Arquitetura OCI, OKE, OCIR & ArgoCD
+# SolidaryTech — Arquitetura OCI, OKE, GHCR & ArgoCD
 
-**Blueprint Visual da Plataforma Cloud-Native & GitOps na Oracle Cloud Infrastructure (`sa-saopaulo-1`)**
+Blueprint Visual da Plataforma Cloud-Native & GitOps na Oracle Cloud Infrastructure (`sa-saopaulo-1`)
 
 [Topologia](#1-topologia-cloud--kubernetes) •
 [Mapa de Componentes](#2-mapa-de-componentes) •
-[Fluxo GitOps & OCIR](#3-fluxo-gitops--ocir) •
+[Fluxo GitOps & GHCR](#3-fluxo-gitops--ghcr) •
 [Cluster OKE & Workloads](#4-cluster-oke--workloads) •
 [Ciclo de Vida ArgoCD](#5-ciclo-de-vida-argocd) •
 [Matriz de Segurança](#6-matriz-de-segurança)
@@ -18,11 +18,11 @@ flowchart TB
         Admin["Operador GitOps"]
         Git["GitHub (k8s/overlays/oci-prod)"]
         Actions["GitHub Actions (CI / Bootstrap)"]
+        GHCR["GitHub Container Registry<br/>ghcr.io"]
     end
 
     subgraph OCI["OCI Region: sa-saopaulo-1"]
         Vault["OCI Vault<br/>solidarytech-vault-prod"]
-        OCIR["OCIR Registry<br/>gru.ocir.io"]
         Bucket["Object Storage<br/>solidarytech-tfstate-prod"]
 
         subgraph VCN["VCN Isolada"]
@@ -31,7 +31,7 @@ flowchart TB
             end
 
             subgraph PrivNet["Subnet Privada"]
-                subgraph OKE["OKE Cluster (A1 ARM64 Always Free; fallback automático E4/E3/Standard3)"]
+                subgraph OKE["OKE Cluster - Warm Standby (A1 ARM64 sujeito a capacidade; fallback pago E4/E3/Standard3)"]
                     Traefik["Traefik Proxy<br/>ns: traefik"]
                     Argo["ArgoCD<br/>ns: argocd (/argocd)"]
 
@@ -62,12 +62,12 @@ flowchart TB
 
     Actions -->|State| Bucket
     Actions -->|Secrets| Vault
-    Actions -->|Push SHA| OCIR
-    Actions -->|Update Tag| Git
+    Actions -->|Push sha-commit + digest| GHCR
+    Actions -->|Update Tag/Digest| Git
 
     Argo -->|Sync Manifests| Git
     Argo -->|Reconcile| AppNS
-    OKE -->|Pull via ocir-secret| OCIR
+    OKE -->|Pull via ghcr-secret| GHCR
 ```
 
 ## 2. Mapa de Componentes
@@ -76,14 +76,14 @@ flowchart TB
 mindmap
   root((SolidaryTech OCI))
     OKE Cluster
-      Control Plane Gerenciado
-      Node Pool A1/A2 ARM64; fallback x86 E4/E3/Standard3 Flex
+      Control Plane Gerenciado (Warm Standby)
+      Node Pool A1 Always Free sujeito a capacidade; A2/E4/E3/Standard3 pagos sob demanda
       Runtime CRI-O Enforcing
-    OCIR Registry
-      Endpoint gru.ocir.io
-      Imagens linux/arm64 + linux/amd64
-      Tags Imutáveis Full SHA
-      Auth via ocir-secret
+    GHCR Registry
+      Endpoint ghcr.io
+      Imagens linux/amd64 + linux/arm64
+      Tags Imutaveis sha-commit e Digest
+      Auth via ghcr-secret
     ArgoCD
       Application solidarytech-oci-prod
       Subpath /argocd via Traefik
@@ -101,17 +101,17 @@ mindmap
 
 | Domínio | Recurso | Identificador / Endpoint | Função |
 | --- | --- | --- | --- |
-| **OKE** | Cluster Kubernetes | `solidarytech-oke-cluster` | Nós `VM.Standard.A1.Flex` ARM64 por padrão; fallback x86 `E4/E3/Standard3.Flex` sob demanda |
-| **OCIR** | Container Registry | `gru.ocir.io/<namespace>/solidarytech/*` | Armazenamento privado de imagens multi-arch (`linux/arm64`, `linux/amd64`) com tag `FULL_SHA` |
-| **ArgoCD** | GitOps Controller | `solidarytech-oci-prod` (`/argocd`) | Reconciliação contínua entre `k8s/overlays/oci-prod` e o cluster |
-| **Ingress** | Traefik + OCI LB | Subnet Pública (`:80`) | Ponto único de entrada HTTP para APIs e interface web do ArgoCD |
-| **Vault** | Cofre de Segredos | `solidarytech-vault-prod` | Guarda token OCIR, credenciais PostgreSQL e senha admin do ArgoCD |
-| **Dados** | PostgreSQL Privado | Subnet Privada (`:5432`) | Bancos `ngos` e `donations` isolados da internet |
+| OKE | Cluster Kubernetes (Warm Standby) | `solidarytech-oke-cluster` | Nós `VM.Standard.A1.Flex` ARM64 por padrão (até 2 OCPUs / 12 GB Always Free, sujeito à disponibilidade); `A2.Flex` e x86 `E4/E3/Standard3.Flex` são sob demanda pagos |
+| GHCR | Container Registry Neutro | `ghcr.io/<owner>/<repo>/*` | Armazenamento de imagens multi-arch (`linux/amd64`, `linux/arm64`) com tag imutável `sha-<commit>` e digest SHA-256 |
+| ArgoCD | GitOps Controller | `solidarytech-oci-prod` (`/argocd`) | Reconciliação contínua entre `k8s/overlays/oci-prod` e o cluster |
+| Ingress | Traefik + OCI LB | Subnet Pública (`:80`) | Ponto único de entrada HTTP para APIs e interface web do ArgoCD |
+| Vault | Cofre de Segredos | `solidarytech-vault-prod` | Guarda credenciais PostgreSQL, senhas administrativas do ArgoCD/Grafana e tokens opcionais |
+| Dados | PostgreSQL Privado | Subnet Privada (`:5432`) | Bancos `ngos` e `donations` isolados da internet (origem da replicação lógica para a camada AWS) |
 
-## 3. Fluxo GitOps & OCIR
+## 3. Fluxo GitOps & GHCR
 
 > [!NOTE]
-> **Desacoplamento CI - CD:** O GitHub Actions nunca aplica manifestos de aplicação diretamente no OKE. Ele publica a imagem no **OCIR** (`gru.ocir.io`) e atualiza o SHA no Git; o **ArgoCD** detecta o commit e executa o rollout.
+> Desacoplamento CI - CD: O GitHub Actions nunca aplica manifestos de aplicação diretamente no OKE. Ele autentica no GHCR (`ghcr.io`) via `GITHUB_TOKEN`, publica imagens multi-arch com tag imutável `sha-<commit>` e digest, e atualiza o overlay no Git; o ArgoCD detecta o commit e executa o rollout.
 
 ```mermaid
 sequenceDiagram
@@ -119,18 +119,18 @@ sequenceDiagram
     participant Dev as Developer
     participant GH as GitHub (master)
     participant CI as ci-apps.yml
-    participant OCIR as OCIR (gru.ocir.io)
+    participant GHCR as GHCR (ghcr.io)
     participant Argo as ArgoCD
     participant OKE as OKE Nodes (CRI-O)
 
     Dev->>GH: Push em services/**
     GH->>CI: Dispara build multi-arch
-    CI->>OCIR: docker buildx push :FULL_SHA
-    CI->>GH: Commit [skip ci] em kustomization.yaml
-    Argo->>GH: Polling / Detecção de novo SHA
+    CI->>GHCR: docker buildx push :sha-COMMIT (amd64 + arm64)
+    CI->>GH: Commit [skip ci] em kustomization.yaml (newTag + digest)
+    Argo->>GH: Polling / Detecção de nova referência imutável
     Argo->>OKE: Aplica Deployment atualizado
-    OKE->>OCIR: Pull autenticado (ocir-secret @ gru.ocir.io)
-    OCIR-->>OKE: Imagem da arquitetura do worker selecionada
+    OKE->>GHCR: Pull autenticado (ghcr-secret @ ghcr.io)
+    GHCR-->>OKE: Imagem da arquitetura do worker selecionada
     OKE-->>Argo: RollingUpdate concluído (1/1 Ready)
 ```
 
@@ -151,7 +151,7 @@ graph LR
             S2["Service :8082"] --> D2["Deployment: donation-service"]
             S3["Service :8083"] --> D3["Deployment: volunteer-service"]
             J1["Job: db-init (docker.io/library/postgres:15-alpine)"]
-            SA["ServiceAccount: default + ocir-secret"]
+            SA["ServiceAccount: default + ghcr-secret"]
         end
 
         subgraph NS2["ns: argocd"]
@@ -194,16 +194,18 @@ stateDiagram-v2
 
 | Camada | Controle Implementado | Evidência no Repositório |
 | --- | --- | --- |
-| **Segredos** | Zero credenciais no Git ou logs; leitura dinâmica do **OCI Vault** | `infra/scripts/oci-secrets-preflight.sh` |
-| **Rede API** | Liberação temporária e autorrevogável de `TCP/6443` por IP do runner | `.github/workflows/gitops-oke-bootstrap.yml` |
-| **Banco de Dados** | PostgreSQL isolado em subnet privada sem IP público | `infra/modules/oci/` |
-| **Supply Chain** | Imagens privadas no OCIR puxadas por `FULL_SHA` imutável | `k8s/overlays/oci-prod/kustomization.yaml` |
-| **Hardening Pods** | `allowPrivilegeEscalation: false` e `capabilities.drop: ["ALL"]` no `db-init` | `k8s/base/db-init-job.yaml` |
-| **FinOps & Estado** | Vault e OCIR desacoplados do `terraform destroy` (`removed { destroy = false }`) | `infra/environments/oci-prod/` |
+| Segredos | Zero credenciais no Git ou logs; leitura dinâmica do OCI Vault e GitHub Secrets | `infra/scripts/oci-secrets-preflight.sh` |
+| Rede API | Liberação temporária e autorrevogável de `TCP/6443` por IP do runner | `.github/workflows/gitops-oke-bootstrap.yml` |
+| Banco de Dados | PostgreSQL isolado em subnet privada sem IP público | `infra/modules/oci/` |
+| Supply Chain | Imagens multi-arch no GHCR referenciadas por `sha-<commit>` e digest imutável (sem `latest`) | `k8s/overlays/oci-prod/kustomization.yaml` |
+| Hardening Pods | `allowPrivilegeEscalation: false` e `capabilities.drop: ["ALL"]` no `db-init` | `k8s/overlays/oci-prod/db-init-job.yaml` |
+| FinOps & Estado | Tags padronizadas (`Project=SolidaryTech`, `Environment=Production`, `CostCenter=NGO-Core`) e recursos persistentes fora do `terraform destroy` | `infra/environments/oci-prod/` |
 
-## 7. Capacidade dos Worker Nodes e fallback automático
+## 7. Capacidade dos Worker Nodes, Premissas de Custo e Papel Warm Standby
 
-O Node Pool usa `VM.Standard.A1.Flex`, 2 OCPUs e 12 GB de RAM como padrão Always Free, com imagem OKE `aarch64`. A OCI pode retornar `Out of host capacity` ou `LimitExceeded` ao criar o pool, mesmo quando a configuração Terraform é válida.
+O Node Pool usa `VM.Standard.A1.Flex`, 2 OCPUs e 12 GB de RAM como perfil padrão Always Free (dentro do limite Always Free de até 2 OCPUs / 12 GB adotado pelo projeto na região `sa-saopaulo-1`), com imagem OKE `aarch64`. Esse shape está sujeito à disponibilidade de capacidade física da OCI, que pode retornar `Out of host capacity` ou `LimitExceeded` ao criar o pool, mesmo quando a configuração Terraform é válida.
+
+Na arquitetura multicloud e de Disaster Recovery, o OKE exerce o papel de ambiente de computação Warm Standby / sob demanda. Não se deve assumir custo zero sem validação efetiva no OCI Cost Analysis: embora o shape `VM.Standard.A1.Flex` (dentro das cotas Always Free) e o control plane `BASIC_CLUSTER` se enquadrem na camada gratuita, recursos associados como `VM.Standard.A2.Flex` (shape ARM64 pago, não Always Free), fallbacks x86 (`E4.Flex`, `E3.Flex`, `Standard3.Flex`), OCI Database with PostgreSQL (`PostgreSQL.VM.Standard.E5.Flex`), NAT Gateway, Load Balancer e volumes podem gerar cobrança conforme uso e região.
 
 No `workflow_dispatch` de `infra-oci-lifecycle.yml`, `action=apply` executa `terraform apply -auto-approve -input=false` nesta ordem de custo:
 

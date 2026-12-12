@@ -13,7 +13,7 @@ OCIR_SECRET_NAME="solidarytech-ocir-token"
 ARGOCD_ADMIN_SECRET_NAME="solidarytech-argocd-admin-password"
 GRAFANA_ADMIN_SECRET_NAME="solidarytech-grafana-admin-password"
 GITHUB_SELF_HEALING_SECRET_NAME="solidarytech-github-self-healing-token"
-FINOPS_TAGS='{"Project":"Solidary Tech","Environment":"Production","CostCenter":"NGO-Core","ManagedBy":"CI-Preflight"}'
+FINOPS_TAGS='{"Project":"SolidaryTech","Environment":"Production","CostCenter":"NGO-Core","ManagedBy":"CI-Preflight"}'
 trap 'unset GENERATED_PASSWORD SECRET_CONTENT_BASE64 GENERATED_OCIR_TOKEN OCIR_SECRET_CONTENT_BASE64 GENERATED_ARGOCD_ADMIN_PASSWORD ARGOCD_ADMIN_SECRET_CONTENT_BASE64 GENERATED_GRAFANA_ADMIN_PASSWORD GRAFANA_ADMIN_SECRET_CONTENT_BASE64' EXIT
 
 for command in oci jq openssl base64 tr cut; do

@@ -25,7 +25,7 @@ variable "kubernetes_version" {
 }
 
 variable "worker_shape" {
-  description = "Shape ativo dos Worker Nodes"
+  description = "Shape ativo dos Worker Nodes (VM.Standard.A1.Flex Always Free sujeito a disponibilidade; A2, E3, E4 e Standard3 sao sob demanda pagos)"
   type        = string
   default     = "VM.Standard.A1.Flex"
 

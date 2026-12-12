@@ -1,0 +1,317 @@
+name: Preflight AWS Academy
+
+on:
+  workflow_dispatch:
+    inputs:
+      aws_region:
+        description: "Região AWS para validação não destrutiva"
+        required: false
+        default: "us-east-1"
+        type: string
+      lab_role_name:
+        description: "Nome da IAM Role pré-existente no AWS Academy Learner Lab"
+        required: false
+        default: "LabRole"
+        type: string
+      lab_instance_profile_name:
+        description: "Nome do Instance Profile pré-existente no AWS Academy Learner Lab"
+        required: false
+        default: "LabInstanceProfile"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-academy-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight-permissions:
+    name: Validar credenciais STS e permissões do Learner Lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AWS_REGION: ${{ inputs.aws_region }}
+      AWS_DEFAULT_REGION: ${{ inputs.aws_region }}
+      LAB_ROLE_NAME: ${{ inputs.lab_role_name }}
+      LAB_INSTANCE_PROFILE_NAME: ${{ inputs.lab_instance_profile_name }}
+    steps:
+      - name: Checkout do código
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Validar ferramentas no runner
+        id: tools
+        run: |
+          set -euo pipefail
+          for cmd in aws jq python3; do
+            if ! command -v "${cmd}" >/dev/null 2>&1; then
+              echo "ERRO: Ferramenta obrigatória ausente no runner: ${cmd}" >&2
+              exit 1
+            fi
+          done
+          aws --version
+
+      - name: Validar credenciais STS e sondar permissões de forma não destrutiva
+        id: preflight
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          cleanup() {
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+            unset CALLER_JSON CALLER_ACCOUNT CALLER_ARN
+          }
+          trap cleanup EXIT
+
+          REPORT_FILE="${RUNNER_TEMP}/aws-academy-preflight-summary.md"
+          : > "${REPORT_FILE}"
+
+          if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            {
+              echo "## Preflight AWS Academy"
+              echo
+              echo "Falha de pré-requisito: os GitHub Secrets AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY devem estar configurados antes da execução."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "ERRO: GitHub Secrets AWS_ACCESS_KEY_ID ou AWS_SECRET_ACCESS_KEY ausentes." >&2
+            exit 1
+          fi
+
+          SESSION_TOKEN_STATUS="ausente (credencial sem session token)"
+          if [[ -n "${AWS_SESSION_TOKEN:-}" ]]; then
+            SESSION_TOKEN_STATUS="configurado (credencial temporária STS)"
+          fi
+
+          if ! CALLER_JSON=$(aws sts get-caller-identity --output json 2>/dev/null); then
+            {
+              echo "## Preflight AWS Academy"
+              echo
+              echo "Falha na validação STS (aws sts get-caller-identity). Verifique se a sessão do Learner Lab está ativa e se AWS_SESSION_TOKEN foi atualizado."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "ERRO: Credenciais STS inválidas ou expiradas." >&2
+            exit 1
+          fi
+
+          CALLER_ACCOUNT=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
+          CALLER_ARN=$(jq -r '.Arn // empty' <<<"${CALLER_JSON}")
+          MASKED_ACCOUNT="****${CALLER_ACCOUNT: -4}"
+          MASKED_ARN="${CALLER_ARN//${CALLER_ACCOUNT}/${MASKED_ACCOUNT}}"
+
+          LAB_ROLE_STATUS="indisponível"
+          LAB_ROLE_ARN=""
+          if LAB_ROLE_JSON=$(aws iam get-role --role-name "${LAB_ROLE_NAME}" --output json 2>/dev/null); then
+            LAB_ROLE_ARN=$(jq -r '.Role.Arn // empty' <<<"${LAB_ROLE_JSON}")
+            LAB_ROLE_STATUS="disponível (${LAB_ROLE_NAME})"
+          else
+            LAB_ROLE_ARN="arn:aws:iam::${CALLER_ACCOUNT}:role/${LAB_ROLE_NAME}"
+            LAB_ROLE_STATUS="leitura IAM negada ou role ausente (usando ARN inferido para simulação)"
+          fi
+
+          INSTANCE_PROFILE_STATUS="indisponível"
+          if aws iam get-instance-profile --instance-profile-name "${LAB_INSTANCE_PROFILE_NAME}" >/dev/null 2>&1; then
+            INSTANCE_PROFILE_STATUS="disponível (${LAB_INSTANCE_PROFILE_NAME})"
+          else
+            INSTANCE_PROFILE_STATUS="leitura IAM negada ou instance profile ausente"
+          fi
+
+          EKS_SLR_STATUS="ausente ou leitura IAM bloqueada"
+          if aws iam get-role --role-name "AWSServiceRoleForAmazonEKS" >/dev/null 2>&1; then
+            EKS_SLR_STATUS="já existe (AWSServiceRoleForAmazonEKS)"
+          fi
+
+          # 1. Simulação de políticas IAM (quando permitida pelo Lab)
+          SIM_AVAILABLE="false"
+          SIM_TARGET_ARN="${LAB_ROLE_ARN}"
+          SIM_ACTIONS=(
+            "eks:CreateCluster"
+            "eks:DescribeCluster"
+            "eks:CreateNodegroup"
+            "iam:CreateServiceLinkedRole"
+            "iam:PassRole"
+            "ec2:CreateVpc"
+            "ec2:CreateSubnet"
+            "ec2:CreateSecurityGroup"
+            "ec2:CreateVolume"
+            "ec2:RunInstances"
+            "dynamodb:CreateTable"
+            "dynamodb:DescribeTable"
+            "dynamodb:UpdateContinuousBackups"
+          )
+
+          SIM_TABLE=""
+          SIM_EKS_CREATE="indeterminado"
+          SIM_IAM_SLR="indeterminado"
+          if SIM_JSON=$(aws iam simulate-principal-policy \
+            --policy-source-arn "${SIM_TARGET_ARN}" \
+            --action-names "${SIM_ACTIONS[@]}" \
+            --output json 2>/dev/null); then
+            SIM_AVAILABLE="true"
+            while IFS=$'\t' read -r act dec; do
+              SIM_TABLE+="| \`${act}\` | \`${dec}\` |"$'\n'
+              if [[ "${act}" == "eks:CreateCluster" ]]; then
+                SIM_EKS_CREATE="${dec}"
+              elif [[ "${act}" == "iam:CreateServiceLinkedRole" ]]; then
+                SIM_IAM_SLR="${dec}"
+              fi
+            done < <(jq -r '.EvaluationResults[] | [.EvalActionName, .EvalDecision] | @tsv' <<<"${SIM_JSON}")
+          else
+            SIM_TABLE="| iam:SimulatePrincipalPolicy | indisponível (negado pelas restrições do Learner Lab; avalie os testes dry-run/describe abaixo) |"$'\n'
+          fi
+
+          # 2. Sondagens não destrutivas por serviço (--dry-run e describe/list)
+          classify_dry_run() {
+            local output="$1"
+            if grep -q "DryRunOperation" <<<"${output}"; then
+              printf 'permitido (DryRunOperation)'
+            elif grep -qE "UnauthorizedOperation|AccessDenied" <<<"${output}"; then
+              printf 'negado (UnauthorizedOperation/AccessDenied)'
+            else
+              printf 'indeterminado (%s)' "$(printf '%s' "${output}" | tr '\n' ' ' | cut -c1-120 | tr '|' '/')"
+            fi
+          }
+
+          EKS_LIST_STATUS="negado"
+          if EKS_ERR=$(aws eks list-clusters --region "${AWS_REGION}" --output json 2>&1); then
+            EKS_COUNT=$(jq '.clusters | length' <<<"${EKS_ERR}")
+            EKS_LIST_STATUS="permitido (${EKS_COUNT} cluster(s) listado(s))"
+          else
+            EKS_LIST_STATUS="negado ou indisponível ($(printf '%s' "${EKS_ERR}" | tr '\n' ' ' | cut -c1-100 | tr '|' '/'))"
+          fi
+
+          VPC_DESCRIBE_STATUS="negado"
+          FIRST_VPC_ID=""
+          if VPC_OUT=$(aws ec2 describe-vpcs --region "${AWS_REGION}" --max-results 5 --output json 2>&1); then
+            VPC_COUNT=$(jq '.Vpcs | length' <<<"${VPC_OUT}")
+            FIRST_VPC_ID=$(jq -r '.Vpcs[0].VpcId // empty' <<<"${VPC_OUT}")
+            VPC_DESCRIBE_STATUS="permitido (${VPC_COUNT} VPC(s) visível(is))"
+          else
+            VPC_DESCRIBE_STATUS="negado ($(printf '%s' "${VPC_OUT}" | tr '\n' ' ' | cut -c1-100 | tr '|' '/'))"
+          fi
+
+          set +e
+          VPC_DRY_OUT=$(aws ec2 create-vpc --region "${AWS_REGION}" --cidr-block 10.250.0.0/16 --dry-run 2>&1)
+          set -e
+          VPC_DRY_STATUS=$(classify_dry_run "${VPC_DRY_OUT}")
+
+          SG_DRY_ARGS=(--region "${AWS_REGION}" --group-name solidarytech-preflight-dryrun --description "dry-run" --dry-run)
+          if [[ -n "${FIRST_VPC_ID}" ]]; then
+            SG_DRY_ARGS+=(--vpc-id "${FIRST_VPC_ID}")
+          fi
+          set +e
+          SG_DRY_OUT=$(aws ec2 create-security-group "${SG_DRY_ARGS[@]}" 2>&1)
+          set -e
+          SG_DRY_STATUS=$(classify_dry_run "${SG_DRY_OUT}")
+
+          FIRST_AZ=""
+          if AZ_OUT=$(aws ec2 describe-availability-zones --region "${AWS_REGION}" --filters Name=state,Values=available --output json 2>/dev/null); then
+            FIRST_AZ=$(jq -r '.AvailabilityZones[0].ZoneName // empty' <<<"${AZ_OUT}")
+          fi
+          if [[ -n "${FIRST_AZ}" ]]; then
+            set +e
+            VOL_DRY_OUT=$(aws ec2 create-volume --region "${AWS_REGION}" --availability-zone "${FIRST_AZ}" --volume-type gp3 --size 20 --dry-run 2>&1)
+            set -e
+            VOL_DRY_STATUS=$(classify_dry_run "${VOL_DRY_OUT}")
+          else
+            VOL_DRY_STATUS="ignorado (nenhuma AZ disponível retornada)"
+          fi
+
+          UBUNTU_AMI=""
+          if AMI_OUT=$(aws ec2 describe-images \
+            --region "${AWS_REGION}" \
+            --owners 099720109477 \
+            --filters "Name=name,Values=ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server-*" "Name=state,Values=available" \
+            --query 'reverse(sort_by(Images, &CreationDate))[0].ImageId' \
+            --output text 2>/dev/null) && [[ "${AMI_OUT}" == ami-* ]]; then
+            UBUNTU_AMI="${AMI_OUT}"
+          fi
+          if [[ -n "${UBUNTU_AMI}" ]]; then
+            set +e
+            EC2_DRY_OUT=$(aws ec2 run-instances --region "${AWS_REGION}" --image-id "${UBUNTU_AMI}" --instance-type t3.small --dry-run 2>&1)
+            set -e
+            EC2_DRY_STATUS=$(classify_dry_run "${EC2_DRY_OUT}")
+          else
+            EC2_DRY_STATUS="ignorado (AMI Ubuntu 22.04 não localizada via describe-images)"
+          fi
+
+          DDB_LIST_STATUS="negado"
+          if DDB_OUT=$(aws dynamodb list-tables --region "${AWS_REGION}" --max-items 5 --output json 2>&1); then
+            DDB_COUNT=$(jq '.TableNames | length' <<<"${DDB_OUT}")
+            DDB_LIST_STATUS="permitido (${DDB_COUNT} tabela(s) listada(s))"
+          else
+            DDB_LIST_STATUS="negado ($(printf '%s' "${DDB_OUT}" | tr '\n' ' ' | cut -c1-100 | tr '|' '/'))"
+          fi
+
+          DDB_DESCRIBE_STATUS="negado"
+          set +e
+          DDB_DESC_OUT=$(aws dynamodb describe-table --region "${AWS_REGION}" --table-name solidarytech-volunteers --output json 2>&1)
+          DDB_DESC_RC=$?
+          set -e
+          if [[ "${DDB_DESC_RC}" -eq 0 ]]; then
+            DDB_TABLE_STATE=$(jq -r '.Table.TableStatus // "UNKNOWN"' <<<"${DDB_DESC_OUT}")
+            DDB_DESCRIBE_STATUS="permitido (tabela solidarytech-volunteers já existe; status=${DDB_TABLE_STATE})"
+          elif grep -q "ResourceNotFoundException" <<<"${DDB_DESC_OUT}"; then
+            DDB_DESCRIBE_STATUS="permitido (tabela solidarytech-volunteers ainda não criada)"
+          else
+            DDB_DESCRIBE_STATUS="negado ($(printf '%s' "${DDB_DESC_OUT}" | tr '\n' ' ' | cut -c1-100 | tr '|' '/'))"
+          fi
+
+          # Avaliação consolidada de viabilidade do EKS
+          EKS_VERDICT="validação complementar necessária antes do provisionamento do EKS"
+          if [[ "${SIM_AVAILABLE}" == "true" ]]; then
+            if [[ "${SIM_EKS_CREATE}" == "allowed" && ( "${SIM_IAM_SLR}" == "allowed" || "${EKS_SLR_STATUS}" == "já existe"* ) ]]; then
+              EKS_VERDICT="viável (eks:CreateCluster permitido e Service-Linked Role disponível ou criável)"
+            elif [[ "${SIM_EKS_CREATE}" != "allowed" ]]; then
+              EKS_VERDICT="bloqueado pelo Learner Lab (eks:CreateCluster=${SIM_EKS_CREATE}); considerar alternativa EC2/K3s"
+            else
+              EKS_VERDICT="atenção: eks:CreateCluster permitido, mas iam:CreateServiceLinkedRole=${SIM_IAM_SLR} e SLR não confirmada"
+            fi
+          elif [[ "${EKS_LIST_STATUS}" == "permitido"* ]]; then
+            EKS_VERDICT="API EKS acessível para leitura; confirmar criação de cluster com LabRole (simulação IAM bloqueada pelo Lab)"
+          else
+            EKS_VERDICT="API EKS indisponível ou negada neste Learner Lab; priorizar camada de dados EC2/DynamoDB e avaliar compute alternativo"
+          fi
+
+          {
+            echo "## Preflight AWS Academy — Permissões e Prontidão"
+            echo
+            echo "| Verificação | Resultado |"
+            echo "|---|---|"
+            printf '| Região AWS | `%s` |\n' "${AWS_REGION}"
+            printf '| Identidade STS | `%s` |\n' "${MASKED_ARN}"
+            printf '| AWS_SESSION_TOKEN | %s |\n' "${SESSION_TOKEN_STATUS}"
+            printf '| Role pré-existente (%s) | %s |\n' "${LAB_ROLE_NAME}" "${LAB_ROLE_STATUS}"
+            printf '| Instance Profile (%s) | %s |\n' "${LAB_INSTANCE_PROFILE_NAME}" "${INSTANCE_PROFILE_STATUS}"
+            printf '| EKS Service-Linked Role | %s |\n' "${EKS_SLR_STATUS}"
+            echo
+            echo "### Simulação de Política IAM (iam simulate-principal-policy)"
+            echo
+            echo "| Ação IAM | Decisão |"
+            echo "|---|---|"
+            printf '%s' "${SIM_TABLE}"
+            echo
+            echo "### Sondagens Não Destrutivas (--dry-run e describe/list)"
+            echo
+            echo "| Serviço / Teste | Resultado |"
+            echo "|---|---|"
+            printf '| EKS (`list-clusters`) | %s |\n' "${EKS_LIST_STATUS}"
+            printf '| VPC (`describe-vpcs`) | %s |\n' "${VPC_DESCRIBE_STATUS}"
+            printf '| VPC (`create-vpc --dry-run`) | %s |\n' "${VPC_DRY_STATUS}"
+            printf '| Security Group (`create-security-group --dry-run`) | %s |\n' "${SG_DRY_STATUS}"
+            printf '| EBS GP3 (`create-volume --dry-run`) | %s |\n' "${VOL_DRY_STATUS}"
+            printf '| EC2 (`run-instances --dry-run`, t3.small) | %s |\n' "${EC2_DRY_STATUS}"
+            printf '| DynamoDB (`list-tables`) | %s |\n' "${DDB_LIST_STATUS}"
+            printf '| DynamoDB (`describe-table solidarytech-volunteers`) | %s |\n' "${DDB_DESCRIBE_STATUS}"
+            echo
+            echo "### Decisão Arquitetural Recomendada"
+            echo
+            printf -- '- Prontidão EKS: %s.\n' "${EKS_VERDICT}"
+            echo "- Camada de dados AWS (infra/environments/aws-data): requer VPC, Security Group, EBS GP3, EC2 (com LabInstanceProfile) e DynamoDB liberados."
+            echo "- Nenhuma credencial, token de sessão ou ID completo de conta foi exposto neste sumário."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "Preflight não destrutivo AWS Academy concluído com sucesso."

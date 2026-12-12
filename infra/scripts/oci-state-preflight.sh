@@ -36,7 +36,7 @@ if [[ ${GET_EXIT_CODE} -ne 0 || -z "${BUCKET_JSON}" ]]; then
     --public-access-type "NoPublicAccess" \
     --versioning "Enabled" \
     --storage-tier "Standard" \
-    --freeform-tags '{"Project":"Solidary Tech","Environment":"Production","CostCenter":"NGO-Core","ManagedBy":"CI-Preflight"}' \
+    --freeform-tags '{"Project":"SolidaryTech","Environment":"Production","CostCenter":"NGO-Core","ManagedBy":"CI-Preflight"}' \
     >/dev/null
 
   echo "Bucket '${TF_STATE_BUCKET}' criado com sucesso."

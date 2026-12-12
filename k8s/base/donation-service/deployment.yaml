@@ -16,10 +16,10 @@ spec:
         app: donation-service
     spec:
       imagePullSecrets:
-        - name: ocir-secret
+        - name: ghcr-secret
       containers:
         - name: donation-service
-          image: gru.ocir.io/grqecn36frj4/solidarytech/donation-service:latest
+          image: ghcr.io/usercristian/sthackton-multicloud/donation-service:sha-unreleased
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

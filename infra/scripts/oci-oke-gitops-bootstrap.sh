@@ -10,16 +10,17 @@ set +x
 : "${POSTGRES_ADMIN_USERNAME:?Variável POSTGRES_ADMIN_USERNAME não definida}"
 
 VAULT_NAME="solidarytech-vault-prod"
-OCIR_SECRET_NAME="solidarytech-ocir-token"
+GHCR_VAULT_SECRET_NAME="solidarytech-ghcr-token"
 DB_SECRET_NAME="solidarytech-postgres-password"
 ARGOCD_ADMIN_PASSWORD_SECRET_NAME="solidarytech-argocd-admin-password"
 GRAFANA_ADMIN_PASSWORD_SECRET_NAME="solidarytech-grafana-admin-password"
 GITHUB_SELF_HEALING_TOKEN_SECRET_NAME="solidarytech-github-self-healing-token"
+GHCR_USERNAME="${GHCR_USERNAME:-usercristian}"
 POSTGRES_USER="${POSTGRES_ADMIN_USERNAME}"
 POSTGRES_PORT="5432"
 
 cleanup() {
-  unset OCIR_TOKEN DB_PASSWORD
+  unset GHCR_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN DB_PASSWORD
   unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
   unset ARGOCD_ADMIN_PASSWORD ARGOCD_ADMIN_PASSWORD_HASH GRAFANA_ADMIN_PASSWORD
   unset GITHUB_SELF_HEALING_TOKEN
@@ -101,23 +102,37 @@ get_secret_value() {
   printf '%s' "${encoded_content}" | base64 --decode
 }
 
-OCIR_TOKEN=$(get_secret_value "${OCIR_SECRET_NAME}")
 DB_PASSWORD=$(get_secret_value "${DB_SECRET_NAME}")
-if [[ -z "${OCIR_TOKEN}" || -z "${DB_PASSWORD}" ]]; then
-  echo "ERRO: Auth Token do OCIR ou senha PostgreSQL está vazio." >&2
+if [[ -z "${DB_PASSWORD}" ]]; then
+  echo "ERRO: Senha PostgreSQL retornada pelo Vault está vazia." >&2
   exit 1
 fi
 
-OCI_USERNAME=$(oci --auth api_key --region "${OCI_CLI_REGION}" iam user get \
-  --user-id "${OCI_CLI_USER}" \
-  --query 'data.name' \
-  --raw-output)
-TENANCY_NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get \
-  --query 'data' \
-  --raw-output)
-if [[ -z "${OCI_USERNAME}" || -z "${TENANCY_NAMESPACE}" ]]; then
-  echo "ERRO: Usuário OCI ou namespace da tenancy não foi retornado." >&2
-  exit 1
+GHCR_PULL_TOKEN="${GHCR_TOKEN:-}"
+if [[ -z "${GHCR_PULL_TOKEN}" ]]; then
+  GHCR_VAULT_SECRETS=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret list \
+    --compartment-id "${OCI_CLI_COMPARTMENT}" \
+    --vault-id "${VAULT_ID}" \
+    --name "${GHCR_VAULT_SECRET_NAME}" \
+    --all \
+    --query 'data')
+  MATCHING_GHCR_VAULT_SECRETS=$(jq -c --arg name "${GHCR_VAULT_SECRET_NAME}" \
+    '[.[] | select(."secret-name" == $name and ."lifecycle-state" == "ACTIVE")]' \
+    <<<"${GHCR_VAULT_SECRETS}")
+  GHCR_VAULT_COUNT=$(jq 'length' <<<"${MATCHING_GHCR_VAULT_SECRETS}")
+  if [[ "${GHCR_VAULT_COUNT}" -gt 1 ]]; then
+    echo "ERRO: Mais de um secret '${GHCR_VAULT_SECRET_NAME}' ACTIVE encontrado no Vault." >&2
+    exit 1
+  elif [[ "${GHCR_VAULT_COUNT}" -eq 1 ]]; then
+    GHCR_PULL_TOKEN=$(get_secret_value "${GHCR_VAULT_SECRET_NAME}")
+    echo "Token GHCR carregado do OCI Vault (${GHCR_VAULT_SECRET_NAME})."
+  elif [[ -n "${GHCR_FALLBACK_TOKEN:-}" ]]; then
+    GHCR_PULL_TOKEN="${GHCR_FALLBACK_TOKEN}"
+    echo "Aviso: GHCR_READ_TOKEN e '${GHCR_VAULT_SECRET_NAME}' ausentes; usando GITHUB_TOKEN efêmero para ghcr-secret (para pacotes GHCR privados persistentes, configure GHCR_READ_TOKEN ou o segredo no Vault)."
+  else
+    echo "ERRO: Nenhum token disponível para criar ghcr-secret (configure GHCR_READ_TOKEN, '${GHCR_VAULT_SECRET_NAME}' no Vault ou GITHUB_TOKEN)." >&2
+    exit 1
+  fi
 fi
 
 DB_HOST="${POSTGRES_PRIVATE_IP}"
@@ -217,16 +232,17 @@ helm upgrade --install argocd argo/argo-cd \
   --timeout 10m
 
 kubectl create namespace solidarytech --dry-run=client -o yaml | kubectl apply -f -
-kubectl create secret docker-registry ocir-secret \
+kubectl create secret docker-registry ghcr-secret \
   --namespace solidarytech \
-  --docker-server="gru.ocir.io" \
-  --docker-username="${TENANCY_NAMESPACE}/${OCI_USERNAME}" \
-  --docker-password="${OCIR_TOKEN}" \
+  --docker-server="ghcr.io" \
+  --docker-username="${GHCR_USERNAME}" \
+  --docker-password="${GHCR_PULL_TOKEN}" \
   --dry-run=client \
   -o yaml | kubectl apply -f -
 kubectl -n solidarytech patch serviceaccount default \
-  -p '{"imagePullSecrets":[{"name":"ocir-secret"}]}' \
+  -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' \
   >/dev/null
+kubectl -n solidarytech delete secret ocir-secret --ignore-not-found >/dev/null
 kubectl create secret generic solidarytech-db-secret \
   --namespace solidarytech \
   --from-literal="POSTGRES_HOST=${DB_HOST}" \
@@ -237,7 +253,7 @@ kubectl create secret generic solidarytech-db-secret \
   --from-literal="DONATION_DATABASE_URL=${DONATION_DATABASE_URL}" \
   --dry-run=client \
   -o yaml | kubectl apply -f -
-unset OCIR_TOKEN DB_PASSWORD
+unset GHCR_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN DB_PASSWORD
 unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
 
 kubectl rollout status deployment/argocd-server --namespace argocd --timeout=10m

@@ -18,7 +18,7 @@ As fontes principais são a [Application ArgoCD](../k8s/argocd/solidarytech-obse
 
 ## 2. Visão geral e arquitetura implementada
 
-O Node Pool configurado para `oci-prod` usa `VM.Standard.A2.Flex`, arquitetura ARM64, um nó, 2 OCPUs, 12 GB de memória e boot volume de 50 GB. Os componentes da stack com `nodeSelector` nos values estão fixados a Linux ARM64; o comando de instalação do Traefik não define `nodeSelector`.
+O Node Pool configurado para `oci-prod` usa `VM.Standard.A1.Flex` (ARM64) como padrão, com 1 nó, 2 OCPUs, 12 GB de memória e boot volume de 50 GB (dentro do perfil Always Free até 2 OCPUs / 12 GB, sujeito à disponibilidade de capacidade na região `sa-saopaulo-1`). Quando `allow_paid_fallback=true`, o ciclo Terraform pode recorrer a shapes x86 sob demanda (`VM.Standard.E4.Flex`, `VM.Standard.E3.Flex` ou `VM.Standard3.Flex`); `VM.Standard.A2.Flex` também é suportado pelo módulo como shape ARM64 sob demanda (pago, fora do Always Free). Na estratégia multicloud e de DR, o cluster OKE atua como ambiente de computação efêmero/Warm Standby, não devendo ser assumido como custo zero sem validação prévia no OCI Cost Analysis (especialmente em relação a fallback sob demanda, PostgreSQL gerenciado, NAT Gateway e Load Balancers). Os componentes da stack com `nodeSelector` nos values restringem apenas `kubernetes.io/os: linux` (suportando nós `arm64` e `amd64`); o comando de instalação do Traefik não define `nodeSelector`.
 
 ```mermaid
 flowchart LR
@@ -301,7 +301,7 @@ flowchart LR
 
 | Item | Configuração |
 |---|---|
-| Imagem | `otel/opentelemetry-collector-contrib:0.114.0`, multi-arch, com `nodeSelector` ARM64 |
+| Imagem | `otel/opentelemetry-collector-contrib:0.114.0`, multi-arch (`linux/amd64` e `linux/arm64`), com `nodeSelector` `kubernetes.io/os: linux` |
 | Execução | Deployment com 1 réplica em modo gateway; `k8sattributes` associa telemetria aos Pods pelo IP da conexão ou por `k8s.pod.ip`/`k8s.pod.uid` |
 | RBAC | ClusterRole somente leitura (`get`, `list`, `watch`) em `pods`, `namespaces`, `nodes` e `replicasets` |
 | Métricas | Exporters `prometheus` em `0.0.0.0:8889` e `datadog` em paralelo; o receiver de métricas também consome `datadog/connector` para enviar métricas APM `trace.*`; Prometheus mantém o prefixo `solidarytech_otel`, atributos de recurso convertidos em labels e raspagem a cada 30s |

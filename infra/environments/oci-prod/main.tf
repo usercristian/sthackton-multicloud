@@ -1,6 +1,6 @@
 locals {
   finops_tags = {
-    Project     = "Solidary Tech"
+    Project     = "SolidaryTech"
     Environment = "Production"
     CostCenter  = "NGO-Core"
     ManagedBy   = "Terraform-OCI"

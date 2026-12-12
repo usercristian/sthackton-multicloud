@@ -169,52 +169,43 @@ jobs:
     name: donation-service
     needs: [detect-changes, unit-and-static-validation, local-compose-integration]
     if: needs.detect-changes.outputs.donation == 'true'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/_reusable-ci-devsecops.yml
     with:
       service_name: donation-service
       service_path: services/donation-service
       language: go
       push_image: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch' }}
-    secrets:
-      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
-      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
-      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
 
   ngo-service:
     name: ngo-service
     needs: [detect-changes, unit-and-static-validation, local-compose-integration]
     if: needs.detect-changes.outputs.ngo == 'true'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/_reusable-ci-devsecops.yml
     with:
       service_name: ngo-service
       service_path: services/ngo-service
       language: python
       push_image: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch' }}
-    secrets:
-      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
-      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
-      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
 
   volunteer-service:
     name: volunteer-service
     needs: [detect-changes, unit-and-static-validation, local-compose-integration]
     if: needs.detect-changes.outputs.volunteer == 'true'
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/_reusable-ci-devsecops.yml
     with:
       service_name: volunteer-service
       service_path: services/volunteer-service
       language: python
       push_image: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch' }}
-    secrets:
-      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
-      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
-      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
 
   update-gitops-manifests:
     name: Update GitOps image tags
@@ -246,14 +237,22 @@ jobs:
       - name: Checkout do código
         uses: actions/checkout@v4
 
-      - name: Atualizar tags SHA dos serviços publicados
+      - name: Atualizar referências imutáveis GHCR (tag e digest) dos serviços publicados
         env:
           UPDATE_DONATION: ${{ needs['donation-service'].result == 'success' }}
+          DONATION_IMAGE: ${{ needs['donation-service'].outputs.image_name }}
+          DONATION_TAG: ${{ needs['donation-service'].outputs.image_tag }}
+          DONATION_DIGEST: ${{ needs['donation-service'].outputs.image_digest }}
           UPDATE_NGO: ${{ needs['ngo-service'].result == 'success' }}
+          NGO_IMAGE: ${{ needs['ngo-service'].outputs.image_name }}
+          NGO_TAG: ${{ needs['ngo-service'].outputs.image_tag }}
+          NGO_DIGEST: ${{ needs['ngo-service'].outputs.image_digest }}
           UPDATE_VOLUNTEER: ${{ needs['volunteer-service'].result == 'success' }}
+          VOLUNTEER_IMAGE: ${{ needs['volunteer-service'].outputs.image_name }}
+          VOLUNTEER_TAG: ${{ needs['volunteer-service'].outputs.image_tag }}
+          VOLUNTEER_DIGEST: ${{ needs['volunteer-service'].outputs.image_digest }}
         run: |
           set -euo pipefail
-          IMAGE_TAG="${GITHUB_SHA}"
           SHORT_SHA="${GITHUB_SHA::7}"
           KUSTOMIZATION="k8s/overlays/oci-prod/kustomization.yaml"
 
@@ -262,48 +261,108 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          python3 - "${KUSTOMIZATION}" "${IMAGE_TAG}" \
-            "${UPDATE_DONATION}" "${UPDATE_NGO}" "${UPDATE_VOLUNTEER}" <<'PY'
+          python3 - "${KUSTOMIZATION}" <<'PY'
+          import os
+          import re
           import sys
           from pathlib import Path
 
           manifest = Path(sys.argv[1])
-          image_tag = sys.argv[2]
-          selected = {
-              name
-              for name, should_update in zip(
-                  ("donation-service", "ngo-service", "volunteer-service"),
-                  sys.argv[3:],
-              )
-              if should_update == "true"
+          services = {
+              "donation-service": (
+                  os.environ.get("UPDATE_DONATION", ""),
+                  os.environ.get("DONATION_IMAGE", ""),
+                  os.environ.get("DONATION_TAG", ""),
+                  os.environ.get("DONATION_DIGEST", ""),
+              ),
+              "ngo-service": (
+                  os.environ.get("UPDATE_NGO", ""),
+                  os.environ.get("NGO_IMAGE", ""),
+                  os.environ.get("NGO_TAG", ""),
+                  os.environ.get("NGO_DIGEST", ""),
+              ),
+              "volunteer-service": (
+                  os.environ.get("UPDATE_VOLUNTEER", ""),
+                  os.environ.get("VOLUNTEER_IMAGE", ""),
+                  os.environ.get("VOLUNTEER_TAG", ""),
+                  os.environ.get("VOLUNTEER_DIGEST", ""),
+              ),
           }
-          lines = manifest.read_text().splitlines(keepends=True)
-          current_image = None
-          updates = {name: 0 for name in selected}
 
-          for index, line in enumerate(lines):
+          selected = {}
+          for name, (should_update, image_name, image_tag, image_digest) in services.items():
+              if should_update != "true":
+                  continue
+              if not image_name.startswith("ghcr.io/"):
+                  raise SystemExit(f"Imagem inválida para {name}: esperado prefixo ghcr.io/")
+              if not re.fullmatch(r"sha-[0-9a-f]{40}", image_tag):
+                  raise SystemExit(f"Tag imutável inválida para {name}: {image_tag}")
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+                  raise SystemExit(f"Digest inválido para {name}: {image_digest}")
+              selected[name] = (image_name, image_tag, image_digest)
+
+          if not selected:
+              print("Nenhum serviço selecionado para atualização GitOps.")
+              raise SystemExit(0)
+
+          lines = manifest.read_text().splitlines(keepends=True)
+          new_lines = []
+          current_service = None
+          updates = {name: 0 for name in selected}
+          pending_digest = None
+
+          for line in lines:
               if line.startswith("  - name: "):
-                  current_image = line.removeprefix("  - name: ").strip().rsplit("/", 1)[-1]
-              elif current_image in selected and line.startswith("    newTag: "):
-                  lines[index] = f"    newTag: {image_tag}\n"
-                  updates[current_image] += 1
-                  current_image = None
+                  if pending_digest is not None:
+                      new_lines.append(f"    digest: {pending_digest}\n")
+                      pending_digest = None
+                  current_service = line.removeprefix("  - name: ").strip().rsplit("/", 1)[-1]
+                  new_lines.append(line)
+                  continue
+
+              if current_service in selected:
+                  image_name, image_tag, image_digest = selected[current_service]
+                  if line.startswith("    newName: "):
+                      new_lines.append(f"    newName: {image_name}\n")
+                      continue
+                  if line.startswith("    newTag: "):
+                      new_lines.append(f"    newTag: {image_tag}\n")
+                      pending_digest = image_digest
+                      updates[current_service] += 1
+                      continue
+                  if line.startswith("    digest: "):
+                      if pending_digest is not None:
+                          new_lines.append(f"    digest: {pending_digest}\n")
+                          pending_digest = None
+                      else:
+                          new_lines.append(f"    digest: {image_digest}\n")
+                      continue
+
+              if pending_digest is not None and not line.startswith("    "):
+                  new_lines.append(f"    digest: {pending_digest}\n")
+                  pending_digest = None
+                  current_service = None
+
+              new_lines.append(line)
+
+          if pending_digest is not None:
+              new_lines.append(f"    digest: {pending_digest}\n")
 
           invalid = [name for name, count in updates.items() if count != 1]
           if invalid:
-              raise SystemExit(f"Esperada uma única tag por serviço: {', '.join(invalid)}")
+              raise SystemExit(f"Esperada uma única entrada por serviço: {', '.join(invalid)}")
 
-          manifest.write_text("".join(lines))
-          print(f"Serviços com tag atualizada: {', '.join(sorted(selected)) or 'nenhum'}")
+          manifest.write_text("".join(new_lines))
+          print(f"Serviços atualizados com tag imutável e digest: {', '.join(sorted(selected))}")
           PY
 
           if git diff --quiet -- "${KUSTOMIZATION}"; then
-            echo "As tags GitOps já correspondem ao SHA ${SHORT_SHA}; nenhum commit necessário."
+            echo "As referências GitOps já correspondem ao SHA ${SHORT_SHA}; nenhum commit necessário."
             exit 0
           fi
 
           git add -- "${KUSTOMIZATION}"
-          git commit -m "chore(gitops): update image tags to ${SHORT_SHA} [skip ci]"
+          git commit -m "chore(gitops): update ghcr image refs to sha-${SHORT_SHA} [skip ci]"
           git pull --rebase origin master
           git push origin HEAD:master
 

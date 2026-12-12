@@ -16,10 +16,10 @@ spec:
         app: volunteer-service
     spec:
       imagePullSecrets:
-        - name: ocir-secret
+        - name: ghcr-secret
       containers:
         - name: volunteer-service
-          image: gru.ocir.io/grqecn36frj4/solidarytech/volunteer-service:latest
+          image: ghcr.io/usercristian/sthackton-multicloud/volunteer-service:sha-unreleased
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+
+exec > >(tee -a /var/log/solidarytech-pg-bootstrap.log) 2>&1
+echo "[$(date -u +%FT%TZ)] Iniciando bootstrap PostgreSQL 15 (réplica lógica AWS)..."
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  ca-certificates \
+  curl \
+  gnupg \
+  lsb-release \
+  jq \
+  python3 \
+  ssl-cert
+
+install -d -m 0755 /usr/share/postgresql-common/pgdg
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+  | gpg --dearmor -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+  > /etc/apt/sources.list.d/pgdg.list
+
+apt-get update -y
+apt-get install -y --no-install-recommends postgresql-15 postgresql-client-15
+
+# Aguarda e monta o volume EBS GP3 dedicado em /var/lib/postgresql
+DATA_DEVICE=""
+for attempt in $(seq 1 30); do
+  for candidate in /dev/nvme1n1 /dev/xvdf /dev/sdf; do
+    if [[ -b "$${candidate}" ]]; then
+      ROOT_SOURCE=$(findmnt -no SOURCE / || true)
+      if [[ "$${ROOT_SOURCE}" != "$${candidate}"* ]]; then
+        DATA_DEVICE="$${candidate}"
+        break
+      fi
+    fi
+  done
+  if [[ -n "$${DATA_DEVICE}" ]]; then
+    break
+  fi
+  sleep 2
+done
+
+if [[ -n "$${DATA_DEVICE}" ]]; then
+  echo "Volume EBS GP3 detectado em $${DATA_DEVICE}."
+  systemctl stop postgresql
+
+  if ! blkid "$${DATA_DEVICE}" >/dev/null 2>&1; then
+    mkfs.ext4 -F -L pgdata "$${DATA_DEVICE}"
+  fi
+
+  mkdir -p /mnt/pgdata-staging
+  mount "$${DATA_DEVICE}" /mnt/pgdata-staging
+
+  if [[ ! -d /mnt/pgdata-staging/15/main ]]; then
+    cp -a /var/lib/postgresql/. /mnt/pgdata-staging/
+  fi
+
+  umount /mnt/pgdata-staging
+  rmdir /mnt/pgdata-staging
+
+  DATA_UUID=$(blkid -s UUID -o value "$${DATA_DEVICE}")
+  if ! grep -q "$${DATA_UUID}" /etc/fstab; then
+    echo "UUID=$${DATA_UUID} /var/lib/postgresql ext4 defaults,nofail,noatime 0 2" >> /etc/fstab
+  fi
+  mount /var/lib/postgresql
+  chown -R postgres:postgres /var/lib/postgresql
+  chmod 700 /var/lib/postgresql/15/main
+  systemctl start postgresql
+else
+  echo "AVISO: Volume EBS secundário não detectado no tempo limite; mantendo /var/lib/postgresql no volume raiz."
+fi
+
+PG_CONF_DIR="/etc/postgresql/15/main"
+cat > "$${PG_CONF_DIR}/conf.d/99-solidarytech-replica.conf" <<'EOF'
+listen_addresses = '*'
+port = 5432
+ssl = on
+ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'
+ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'
+password_encryption = scram-sha-256
+wal_level = logical
+max_replication_slots = 4
+max_logical_replication_workers = 4
+max_worker_processes = 8
+EOF
+
+cat > "$${PG_CONF_DIR}/pg_hba.conf" <<'EOF'
+# Local administration
+local   all             postgres                                peer
+local   all             all                                     scram-sha-256
+hostssl all             all             127.0.0.1/32            scram-sha-256
+hostssl all             all             ::1/128                 scram-sha-256
+
+# Sub-rede interna AWS (SSL/TLS obrigatorio)
+hostssl all             all             ${subnet_cidr}          scram-sha-256
+
+# CIDRs autorizados da OCI (SSL/TLS obrigatorio)
+%{ for cidr in oci_authorized_cidrs ~}
+hostssl all             all             ${cidr}                 scram-sha-256
+%{ endfor ~}
+
+# Bloqueia qualquer conexao TCP remota sem SSL/TLS
+hostnossl all           all             0.0.0.0/0               reject
+hostnossl all           all             ::/0                    reject
+EOF
+
+chown postgres:postgres "$${PG_CONF_DIR}/conf.d/99-solidarytech-replica.conf" "$${PG_CONF_DIR}/pg_hba.conf"
+chmod 640 "$${PG_CONF_DIR}/conf.d/99-solidarytech-replica.conf" "$${PG_CONF_DIR}/pg_hba.conf"
+
+systemctl restart postgresql
+
+# Cria bancos e tabelas com schema identico ao primario OCI (sem seed INSERTs para evitar
+# conflito de chave primaria ou email UNIQUE durante o copy_data inicial da subscription).
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+SELECT 'CREATE DATABASE ngos'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'ngos')
+\gexec
+SELECT 'CREATE DATABASE donations'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'donations')
+\gexec
+SQL
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d ngos <<'SQL'
+CREATE TABLE IF NOT EXISTS ngos (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    email VARCHAR(100) UNIQUE NOT NULL,
+    cause VARCHAR(100) NOT NULL,
+    city VARCHAR(100) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+SQL
+
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d donations <<'SQL'
+CREATE TABLE IF NOT EXISTS donations (
+    id SERIAL PRIMARY KEY,
+    ngo_id INT NOT NULL,
+    amount NUMERIC(10, 2) NOT NULL,
+    donor_name VARCHAR(100) NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+SQL
+
+# Mantem a replica protegida contra escritas acidentais ate a promocao controlada.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+ALTER DATABASE ngos SET default_transaction_read_only = on;
+ALTER DATABASE donations SET default_transaction_read_only = on;
+SQL
+
+install -d -m 0750 /etc/solidarytech
+cat > /etc/solidarytech/pg-replica.env <<'EOF'
+AWS_REGION=${aws_region}
+OCI_PRIMARY_HOST=${oci_primary_pg_host}
+OCI_PRIMARY_PORT=${oci_primary_pg_port}
+OCI_PRIMARY_USER=${oci_primary_pg_user}
+OCI_SSL_MODE=${oci_primary_pg_sslmode}
+REPLICATION_SECRET_ARN=${replication_secret_arn}
+EOF
+chmod 640 /etc/solidarytech/pg-replica.env
+
+printf '%s' '${configure_subscription_b64}' | base64 --decode > /usr/local/sbin/solidarytech-pg-configure-subscription.sh
+chmod 750 /usr/local/sbin/solidarytech-pg-configure-subscription.sh
+
+printf '%s' '${promote_replica_script_b64}' | base64 --decode > /usr/local/sbin/solidarytech-pg-promote.sh
+chmod 750 /usr/local/sbin/solidarytech-pg-promote.sh
+
+if [[ -n "${oci_primary_pg_host}" && -n "${replication_secret_arn}" ]]; then
+  echo "Host primário OCI e Secrets Manager informados; tentando configurar subscriptions..."
+  /usr/local/sbin/solidarytech-pg-configure-subscription.sh || \
+    echo "AVISO: Subscription não pôde ser ativada durante o boot; execute /usr/local/sbin/solidarytech-pg-configure-subscription.sh após confirmar conectividade com a OCI."
+else
+  echo "Subscriptions pendentes de ativação operacional: execute /usr/local/sbin/solidarytech-pg-configure-subscription.sh com REPLICATION_PASSWORD ou REPLICATION_SECRET_ARN."
+fi
+
+echo "[$(date -u +%FT%TZ)] Bootstrap PostgreSQL 15 concluído."

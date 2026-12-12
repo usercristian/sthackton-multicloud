@@ -14,12 +14,12 @@ configMapGenerator:
 generatorOptions:
   disableNameSuffixHash: true
 images:
-  - name: gru.ocir.io/grqecn36frj4/solidarytech/ngo-service
-    newName: gru.ocir.io/grqecn36frj4/solidarytech/ngo-service
-    newTag: cb05a6160791906ec002a5205a2f16f92b5a8c4d
-  - name: gru.ocir.io/grqecn36frj4/solidarytech/donation-service
-    newName: gru.ocir.io/grqecn36frj4/solidarytech/donation-service
-    newTag: cb05a6160791906ec002a5205a2f16f92b5a8c4d
-  - name: gru.ocir.io/grqecn36frj4/solidarytech/volunteer-service
-    newName: gru.ocir.io/grqecn36frj4/solidarytech/volunteer-service
-    newTag: cb05a6160791906ec002a5205a2f16f92b5a8c4d
+  - name: ghcr.io/usercristian/sthackton-multicloud/ngo-service
+    newName: ghcr.io/usercristian/sthackton-multicloud/ngo-service
+    newTag: sha-cb05a6160791906ec002a5205a2f16f92b5a8c4d
+  - name: ghcr.io/usercristian/sthackton-multicloud/donation-service
+    newName: ghcr.io/usercristian/sthackton-multicloud/donation-service
+    newTag: sha-cb05a6160791906ec002a5205a2f16f92b5a8c4d
+  - name: ghcr.io/usercristian/sthackton-multicloud/volunteer-service
+    newName: ghcr.io/usercristian/sthackton-multicloud/volunteer-service
+    newTag: sha-cb05a6160791906ec002a5205a2f16f92b5a8c4d
