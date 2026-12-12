@@ -129,9 +129,9 @@ jobs:
           chmod 600 "${OCI_KEY_FILE}" "${HOME}/.oci/config"
           unset OCI_CLI_KEY_CONTENT
 
-      - name: Obter OKE cluster ID e liberar TCP/6443
+      - name: Obter OKE cluster ID (oci-k8s) e liberar TCP/6443
         id: access
-        working-directory: infra/environments/oci-prod
+        working-directory: infra/environments/oci-k8s
         env:
           SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
         run: |
@@ -141,7 +141,7 @@ jobs:
           terraform init -input=false \
             -backend-config="namespace=${TENANCY_NAMESPACE}" \
             -backend-config="bucket=solidarytech-tfstate-prod" \
-            -backend-config="key=oci-prod/terraform.tfstate" \
+            -backend-config="key=oci-k8s/terraform.tfstate" \
             -backend-config="region=${OCI_CLI_REGION}" >/dev/null
           OKE_CLUSTER_ID=$(terraform output -raw oke_cluster_id)
 
@@ -330,25 +330,35 @@ jobs:
           chmod 600 "${OCI_KEY_FILE}" "${HOME}/.oci/config"
           unset OCI_CLI_KEY_CONTENT
 
-      - name: Ler OKE cluster ID do Terraform State OCI
+      - name: Ler OKE cluster ID (oci-k8s) e validar endpoint PostgreSQL (oci-data)
         id: cluster
-        working-directory: infra/environments/oci-prod
         run: |
           set -euo pipefail
           TENANCY_NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get --query 'data' --raw-output)
-          terraform init -input=false \
+          terraform -chdir=infra/environments/oci-k8s init -input=false \
             -backend-config="namespace=${TENANCY_NAMESPACE}" \
             -backend-config="bucket=solidarytech-tfstate-prod" \
-            -backend-config="key=oci-prod/terraform.tfstate" \
+            -backend-config="key=oci-k8s/terraform.tfstate" \
             -backend-config="region=${OCI_CLI_REGION}" >/dev/null
-          OKE_CLUSTER_ID=$(terraform output -raw oke_cluster_id)
+          OKE_CLUSTER_ID=$(terraform -chdir=infra/environments/oci-k8s output -raw oke_cluster_id)
+
+          terraform -chdir=infra/environments/oci-data init -input=false \
+            -backend-config="namespace=${TENANCY_NAMESPACE}" \
+            -backend-config="bucket=solidarytech-tfstate-prod" \
+            -backend-config="key=oci-data/terraform.tfstate" \
+            -backend-config="region=${OCI_CLI_REGION}" >/dev/null
+          POSTGRES_PRIVATE_IP=$(terraform -chdir=infra/environments/oci-data output -raw postgres_private_ip 2>/dev/null || true)
+
           STATE=$(oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster get \
             --cluster-id "${OKE_CLUSTER_ID}" --query 'data."lifecycle-state"' --raw-output)
           if [[ "${STATE}" != "ACTIVE" ]]; then
             echo "ERRO: Cluster OKE não está ACTIVE (estado: ${STATE})." >&2
             exit 1
           fi
-          echo "oke_cluster_id=${OKE_CLUSTER_ID}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "oke_cluster_id=${OKE_CLUSTER_ID}"
+            echo "postgres_private_ip=${POSTGRES_PRIVATE_IP}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Liberar temporariamente TCP/6443 na Security List OCI
         id: security-access

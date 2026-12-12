@@ -1,3 +1,9 @@
+# LEGADO: Este ambiente monolítico foi substituído pelos ambientes separados
+# infra/environments/oci-data (rede, PostgreSQL e IAM policy) e
+# infra/environments/oci-k8s (cluster OKE e Node Pool).
+# Consulte docs/oci-state-migration.md para transferir recursos do state antigo
+# oci-prod/terraform.tfstate sem recriação indevida.
+
 locals {
   finops_tags = {
     Project     = "SolidaryTech"

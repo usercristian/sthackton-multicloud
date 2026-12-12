@@ -4,11 +4,12 @@ Este documento consolida a estratégia multicloud e de continuidade operacional 
 
 ## 1. Arquitetura Dual-Cloud e Isolamento de Estados
 
-A infraestrutura AWS é dividida em dois ambientes Terraform com states S3 completamente independentes para impedir que operações de desligamento ou destruição do cluster Kubernetes afetem dados persistentes:
+A infraestrutura multicloud é dividida em 4 ambientes Terraform simétricos com states completamente independentes para impedir que operações de desligamento ou destruição dos clusters Kubernetes afetem a camada base de rede e dados persistentes:
 
-- Camada de dados (`infra/environments/aws-data`, state `aws-data/terraform.tfstate`): VPC compartilhada (`10.20.0.0/16`) com sub-redes públicas e privadas em pelo menos 2 Availability Zones, tabela DynamoDB `solidarytech-volunteers` (`PAY_PER_REQUEST`, PITR ativo) e instância EC2 com volume EBS GP3 dedicado rodando PostgreSQL 15 como réplica lógica via SSL/TLS. Exporta explicitamente `vpc_id`, `public_subnet_ids`, `private_subnet_ids` e `postgres_replica_private_ip`.
-- Camada de computação (`infra/environments/aws-eks`, state `aws-eks/terraform.tfstate`): cluster Amazon EKS (`1.31` ou `1.32`) e Managed Node Group econômico (`t3.small` ou `t3.medium`, `min=1`, `desired=2`, `max=2`), acoplado à VPC e às sub-redes por variáveis explícitas de entrada (`vpc_id`, `subnet_ids`), sem criar segunda VPC, sem `terraform_remote_state` acoplado e exigindo dois papéis IAM distintos pré-existentes (`cluster_role_arn` confiável por `eks.amazonaws.com` e `node_role_arn` confiável por `ec2.amazonaws.com`).
-- Contingência OCI (`infra/environments/oci-prod`, state `oci-prod/terraform.tfstate`): cluster OKE Warm Standby em `sa-saopaulo-1` e OCI Database with PostgreSQL privado (`10.0.3.0/24:5432`).
+- Camada de dados AWS (`infra/environments/aws-data`, state `aws-data/terraform.tfstate`): VPC compartilhada (`10.20.0.0/16`) com sub-redes públicas e privadas em pelo menos 2 Availability Zones, tabela DynamoDB `solidarytech-volunteers` (`PAY_PER_REQUEST`, PITR ativo) e instância EC2 com volume EBS GP3 dedicado rodando PostgreSQL 15 como réplica lógica via SSL/TLS. Exporta explicitamente `vpc_id`, `public_subnet_ids`, `private_subnet_ids` e `postgres_replica_private_ip`.
+- Camada de computação AWS (`infra/environments/aws-eks`, state `aws-eks/terraform.tfstate`): cluster Amazon EKS (`1.31` ou `1.32`) e Managed Node Group econômico (`t3.small` ou `t3.medium`, `min=1`, `desired=2`, `max=2`), acoplado à VPC e às sub-redes por variáveis explícitas de entrada (`vpc_id`, `subnet_ids`), sem criar segunda VPC, sem `terraform_remote_state` acoplado e exigindo dois papéis IAM distintos pré-existentes (`cluster_role_arn` confiável por `eks.amazonaws.com` e `node_role_arn` confiável por `ec2.amazonaws.com`).
+- Camada de rede e dados OCI (`infra/environments/oci-data`, state `oci-data/terraform.tfstate`): VCN (`10.0.0.0/16`), gateways, tabelas de roteamento, Security Lists, sub-redes (`public-lb`, `private-oke`, `private-db`), política IAM `oci_identity_policy.oke_service_policy` e OCI Database with PostgreSQL privado (`10.0.3.0/24:5432`). Exporta explicitamente `vcn_id`, `lb_subnet_id`, `oke_subnet_id`, `db_subnet_id` e `postgres_private_ip`.
+- Camada de computação OCI (`infra/environments/oci-k8s`, state `oci-k8s/terraform.tfstate`): cluster OKE Warm Standby em `sa-saopaulo-1` e Node Pool acoplados explicitamente a `vcn_id`, `lb_subnet_id` e `oke_subnet_id`, exportando `oke_cluster_id` e `oke_cluster_endpoint`. Para migrar recursos existentes do legado `oci-prod/terraform.tfstate`, consulte [docs/oci-state-migration.md](./oci-state-migration.md).
 
 ```mermaid
 flowchart TB
@@ -69,10 +70,13 @@ Nenhuma Repository Variable manual precisa ser cadastrada para operar a infraest
 
 1. Renove a sessão no AWS Academy Learner Lab e atualize o GitHub Secret `AWS_CREDENTIALS` com o bloco `[default]` completo.
 2. Execute `.github/workflows/infra-multicloud-lifecycle.yml` com `action=apply`:
-   - Estágio 1 (paralelo): provisiona `oci-prod` (`_reusable-terraform-oci.yml`) e `aws-data` (`_reusable-terraform-aws.yml` com preflight AWS Academy embutido e autodescoberta de `oci_authorized_cidrs`).
-   - Estágio 2 (`needs: [aws-data]`): executa `aws-eks` descobrindo automaticamente `vpc_id`, `subnet_ids`, `*-LabEksClusterRole-*` e `*-LabEksNodeRole-*`.
-3. Execute `.github/workflows/gitops-multicloud-bootstrap.yml` (disparo direto, zero inputs): executa em paralelo o bootstrap de OCI OKE e AWS EKS via `_reusable-k8s-bootstrap.yml`, reutilizando a senha PostgreSQL existente (`POSTGRES_PASSWORD`, `AWS_POSTGRES_PASSWORD` ou `solidarytech-postgres-password` no OCI Vault).
-4. Fora das janelas de demonstração, execute `.github/workflows/infra-multicloud-lifecycle.yml` com `action=destroy` (remove `aws-eks` primeiro e depois `aws-data` e `oci-prod` em paralelo).
+   - Estágio 1 (paralelo e independente): `AWS Data` (`aws-data` com preflight AWS Academy embutido e autodescoberta de `oci_authorized_cidrs`) e `OCI Data` (`oci-data` exportando `vcn_id`, `lb_subnet_id`, `oke_subnet_id`, `db_subnet_id`, `postgres_private_ip`).
+   - Estágio 2 (independente por nuvem): `AWS EKS` (`aws-eks` após `aws-data`) e `OCI OKE` (`oci-k8s` após `oci-data`). Falha em uma nuvem não bloqueia a outra.
+3. Execute `.github/workflows/gitops-multicloud-bootstrap.yml` (disparo direto, zero inputs): executa em paralelo o bootstrap de OCI OKE (lendo `oke_cluster_id` de `oci-k8s` e `postgres_private_ip` de `oci-data`) e AWS EKS via `_reusable-k8s-bootstrap.yml`, reutilizando a senha PostgreSQL existente (`POSTGRES_PASSWORD`, `AWS_POSTGRES_PASSWORD` ou `solidarytech-postgres-password` no OCI Vault).
+4. Fora das janelas de demonstração, execute `.github/workflows/infra-multicloud-lifecycle.yml` com `action=destroy-finops` (padrão recomendado):
+   - Remove `AWS EKS` e `OCI OKE` (incluindo Load Balancers) no estágio 1; no estágio 2 remove apenas a EC2 paga em `aws-data` (`-target=module.postgres_replica.aws_volume_attachment.pg_data -target=module.postgres_replica.aws_instance.pg_replica`) e a instância PostgreSQL E5 paga em `oci-data` (`-target=module.postgres`).
+   - Preserva tabela DynamoDB `solidarytech-volunteers`, VPC/VCN, sub-redes, gateways, Security Lists/Groups, volume EBS GP3 de dados PostgreSQL, buckets de state, OCI Vault e imagens no GHCR — permitindo retomada rápida no próximo `action=apply`.
+   - Use `action=destroy-all` apenas quando desejar desmontar integralmente os 4 ambientes (inclusive VPC/VCN, EBS GP3 e DynamoDB).
 
 ### 4.2 Promoção controlada da réplica PostgreSQL 15 na AWS (em falha da OCI)
 
@@ -120,9 +124,9 @@ Valores estimados para referência na região `us-east-1` (AWS) e `sa-saopaulo-1
 | OCI (`oci-prod`) | Fallback OKE pago (`A2`/`E3`/`E4`/`Standard3`) | 1 nó, 2 OCPUs, 12 GB (se ativado) | ~0,06 a 0,10 | ~45,00 a 75,00 | ~1,20 a 2,00 |
 | OCI (`oci-prod`) | OCI Managed PostgreSQL (`E5.Flex`) + NAT GW + LB | 1 OCPU / 16 GB + rede/LB | variável (serviços pagos) | ~80,00 a 140,00 | ~2,50 a 4,00 |
 
-*Observação FinOps: o subtotal contínuo apenas do `aws-eks` (`Control Plane + 2x t3.medium + Classic LB`) ultrapassa USD 150/mês (~USD 73/mês só do Control Plane EKS), consumindo rapidamente créditos acadêmicos do AWS Academy. Por esse motivo, a separação de states entre `aws-data` e `aws-eks` e a ordem de desligamento do `infra-multicloud-lifecycle.yml` (`action=destroy`: remove `aws-eks` primeiro e em seguida `aws-data` e `oci-prod` em paralelo) garantem controle de custos fora das janelas de demonstração sem risco de corrupção de dados persistentes.
+*Observação FinOps: o subtotal contínuo apenas do `aws-eks` (`Control Plane + 2x t3.medium + Classic LB`) ultrapassa USD 150/mês (~USD 73/mês só do Control Plane EKS), e o PostgreSQL gerenciado na OCI também incorre em custo contínuo. Por esse motivo, a separação simétrica em 4 states (`aws-data`, `aws-eks`, `oci-data`, `oci-k8s`) e o modo `destroy-finops` do `infra-multicloud-lifecycle.yml` encerram apenas recursos faturados por hora (EKS, OKE, Load Balancers, EC2 da réplica e PostgreSQL E5), preservando DynamoDB, VPC/VCN, volume EBS GP3, buckets de state, OCI Vault e imagens no GHCR para retomada rápida no próximo `apply`.
 
 ## 6. Estado da Validação
 
-- Configurações Terraform (`aws-data`, `aws-eks`, `oci-prod`), overlays Kustomize (`aws-primary`, `oci-prod`), scripts shell/Python e catálogo consolidado de 4 workflows principais + 5 `_reusable-*.yml` validados localmente.
-- Provisionamento live na AWS/OCI, execução de `infra-multicloud-lifecycle.yml`, `gitops-multicloud-bootstrap.yml` e `dr-failover-and-chaos.yml`, replicação lógica em tempo real e simulação live de failover/failback permanecem pendentes de execução controlada em nuvem.
+- Configurações Terraform (`aws-data`, `aws-eks`, `oci-data`, `oci-k8s`), overlays Kustomize (`aws-primary`, `oci-prod`), scripts shell/Python e catálogo consolidado de 4 workflows principais + 5 `_reusable-*.yml` validados localmente.
+- Provisionamento live na AWS/OCI, migração de state legado (`docs/oci-state-migration.md`), execução de `infra-multicloud-lifecycle.yml` (`apply`/`destroy-finops`/`destroy-all`), `gitops-multicloud-bootstrap.yml` e `dr-failover-and-chaos.yml`, replicação lógica em tempo real e simulação live de failover/failback permanecem pendentes de execução controlada em nuvem.

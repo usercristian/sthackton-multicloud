@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       action:
-        description: "Operação Terraform (plan, apply ou destroy)"
+        description: "Operação Terraform (plan, apply, destroy-finops ou destroy-all)"
         required: true
         type: string
       run_preflight:
@@ -32,7 +32,7 @@ on:
 
 jobs:
   terraform-aws:
-    name: "AWS Infra (${{ inputs.target }} / ${{ inputs.action }})"
+    name: "AWS (${{ inputs.target }} / ${{ inputs.action }})"
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -61,7 +61,7 @@ jobs:
 
       - name: Preflight não destrutivo AWS Academy (STS, IAM roles e dry-run)
         id: aws-preflight
-        if: inputs.run_preflight
+        if: inputs.run_preflight && (inputs.action == 'apply' || inputs.action == 'plan')
         run: |
           set -euo pipefail
           set +x
@@ -111,7 +111,6 @@ jobs:
 
           data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           roles = data.get("Roles") or []
-          account = os.environ.get("CALLER_ACCOUNT", "")
           masked = os.environ.get("MASKED_ACCOUNT", "****")
 
           def services_of(doc):
@@ -201,7 +200,7 @@ jobs:
 
       - name: Preparar OCI CLI opcional para autodescoberta do NAT Gateway
         id: oci-optional-auth
-        if: inputs.target == 'aws-data' && inputs.action != 'destroy'
+        if: inputs.target == 'aws-data' && (inputs.action == 'apply' || inputs.action == 'plan')
         env:
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
@@ -255,8 +254,8 @@ jobs:
           unset ACCOUNT_ID CALLER_JSON
 
           if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
-            if [[ "${TF_ACTION}" == "destroy" ]]; then
-              echo "Bucket de state '${BUCKET_NAME}' inexistente durante destroy; nenhum recurso remoto a remover."
+            if [[ "${TF_ACTION}" == "destroy-finops" || "${TF_ACTION}" == "destroy-all" ]]; then
+              echo "Bucket de state '${BUCKET_NAME}' inexistente durante ${TF_ACTION}; nenhum recurso a remover."
               {
                 echo "state_bucket=${BUCKET_NAME}"
                 echo "state_exists=false"
@@ -313,17 +312,17 @@ jobs:
             -backend-config="encrypt=true"
 
           HAS_RESOURCES="true"
-          if [[ "${TF_ACTION}" == "destroy" ]]; then
+          if [[ "${TF_ACTION}" == "destroy-finops" || "${TF_ACTION}" == "destroy-all" ]]; then
             if [[ -z "$(terraform state list 2>/dev/null || true)" ]]; then
               HAS_RESOURCES="false"
-              echo "State '${TF_STATE_KEY}' já está vazio; destroy será ignorado com sucesso."
+              echo "State '${TF_STATE_KEY}' já está vazio; ${TF_ACTION} será ignorado com sucesso."
             fi
           fi
           echo "has_resources=${HAS_RESOURCES}" >> "${GITHUB_OUTPUT}"
 
       - name: Autodescoberta de contexto AWS e OCI
         id: discover
-        if: steps.state-preflight.outputs.state_exists == 'true' && (inputs.action != 'destroy' || steps.init.outputs.has_resources == 'true')
+        if: steps.state-preflight.outputs.state_exists == 'true' && (inputs.action == 'plan' || inputs.action == 'apply' || steps.init.outputs.has_resources == 'true')
         run: |
           set -euo pipefail
           set +x
@@ -333,20 +332,20 @@ jobs:
 
       - name: Terraform Validate
         id: validate
-        if: steps.state-preflight.outputs.state_exists == 'true' && (inputs.action != 'destroy' || steps.init.outputs.has_resources == 'true')
+        if: steps.state-preflight.outputs.state_exists == 'true' && (inputs.action == 'plan' || inputs.action == 'apply' || steps.init.outputs.has_resources == 'true')
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: terraform validate
 
       - name: Setup Helm para remoção preventiva do Load Balancer do Traefik
         id: setup-helm
-        if: inputs.target == 'aws-eks' && inputs.action == 'destroy' && steps.init.outputs.has_resources == 'true'
+        if: inputs.target == 'aws-eks' && (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all') && steps.init.outputs.has_resources == 'true'
         uses: azure/setup-helm@v4
         with:
           version: v3.16.4
 
       - name: Remover release Traefik antes do destroy do aws-eks
         id: cleanup-eks-lb
-        if: inputs.target == 'aws-eks' && inputs.action == 'destroy' && steps.init.outputs.has_resources == 'true'
+        if: inputs.target == 'aws-eks' && (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all') && steps.init.outputs.has_resources == 'true'
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
           set -euo pipefail
@@ -382,11 +381,29 @@ jobs:
           terraform apply -input=false -auto-approve
           terraform output -json > "${RUNNER_TEMP}/aws-tf-outputs.json"
 
-      - name: Terraform Destroy
+      - name: Terraform Destroy (destroy-finops ou destroy-all)
         id: destroy
-        if: inputs.action == 'destroy' && steps.state-preflight.outputs.state_exists == 'true' && steps.init.outputs.has_resources == 'true'
+        if: (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all') && steps.state-preflight.outputs.state_exists == 'true' && steps.init.outputs.has_resources == 'true'
         working-directory: ${{ env.TF_WORKING_DIR }}
-        run: terraform destroy -input=false -auto-approve
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET_ENV}" == "aws-data" && "${TF_ACTION}" == "destroy-finops" ]]; then
+            TARGETS=()
+            if [[ -n "$(terraform state list module.postgres_replica.aws_volume_attachment.pg_data 2>/dev/null || true)" ]]; then
+              TARGETS+=(-target=module.postgres_replica.aws_volume_attachment.pg_data)
+            fi
+            if [[ -n "$(terraform state list module.postgres_replica.aws_instance.pg_replica 2>/dev/null || true)" ]]; then
+              TARGETS+=(-target=module.postgres_replica.aws_instance.pg_replica)
+            fi
+            if (( ${#TARGETS[@]} > 0 )); then
+              echo "Modo destroy-finops em aws-data: removendo apenas a EC2 paga (preservando VPC, sub-redes, EBS GP3 e tabela DynamoDB solidarytech-volunteers)."
+              terraform destroy "${TARGETS[@]}" -input=false -auto-approve
+            else
+              echo "Instância EC2 da réplica já está ausente no state aws-data; DynamoDB, VPC e volume EBS preservados."
+            fi
+          else
+            terraform destroy -input=false -auto-approve
+          fi
 
       - name: Publicar resumo consolidado em GITHUB_STEP_SUMMARY
         id: summary
@@ -425,11 +442,12 @@ jobs:
               printf '| VPC / Roles IAM | `%s` (cluster=`%s`; node=`%s`) |\n' \
                 "${DISCOVERED_VPC}" "${DISCOVERED_CLUSTER_ROLE:-n/a}" "${DISCOVERED_NODE_ROLE:-n/a}"
             fi
-            if [[ "${TF_ACTION}" == "destroy" && "${HAS_RESOURCES:-}" == "false" ]]; then
-              echo '| Destroy | ignorado (state já estava vazio) |'
+            if [[ "${TF_ACTION}" == "destroy-finops" && "${TARGET_ENV}" == "aws-data" ]]; then
+              printf '| Destroy FinOps (EC2 paga) | `%s` (DynamoDB, VPC, sub-redes e volume EBS GP3 preservados) |\n' "${DESTROY_STATUS:-ignorado}"
+            elif [[ "${TF_ACTION}" == "destroy-finops" || "${TF_ACTION}" == "destroy-all" ]]; then
+              printf '| Destroy | `%s` (state tinha recursos: `%s`) |\n' "${DESTROY_STATUS:-ignorado}" "${HAS_RESOURCES:-n/a}"
             else
-              printf '| Plan / Apply / Destroy | `%s` / `%s` / `%s` |\n' \
-                "${PLAN_STATUS:-ignorado}" "${APPLY_STATUS:-ignorado}" "${DESTROY_STATUS:-ignorado}"
+              printf '| Plan / Apply | `%s` / `%s` |\n' "${PLAN_STATUS:-ignorado}" "${APPLY_STATUS:-ignorado}"
             fi
             echo
             if [[ -f "${RUNNER_TEMP}/aws-tf-outputs.json" ]]; then

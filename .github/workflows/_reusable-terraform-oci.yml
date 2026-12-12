@@ -3,39 +3,63 @@ name: Reusable OCI Terraform Lifecycle
 on:
   workflow_call:
     inputs:
-      action:
-        description: "Ação a executar (plan, apply ou destroy)"
+      target:
+        description: "Ambiente OCI alvo (oci-data ou oci-k8s)"
         required: true
         type: string
-      enable_x86_fallback:
-        description: "Compatibilidade: permite o fallback pago no ciclo automático"
+      action:
+        description: "Ação a executar (plan, apply, destroy-finops ou destroy-all)"
+        required: true
+        type: string
+      vcn_id:
+        description: "OCID explícito da VCN (usado em oci-k8s)"
         required: false
-        type: boolean
-        default: false
+        type: string
+        default: ""
+      lb_subnet_id:
+        description: "OCID explícito da sub-rede pública LB (usado em oci-k8s)"
+        required: false
+        type: string
+        default: ""
+      oke_subnet_id:
+        description: "OCID explícito da sub-rede privada OKE (usado em oci-k8s)"
+        required: false
+        type: string
+        default: ""
       allow_paid_fallback:
-        description: "Permite tentar shapes sob demanda após esgotar as opções Always Free"
+        description: "Permite tentar shapes sob demanda no OKE após esgotar Always Free"
         required: false
         type: boolean
         default: true
-      working_directory:
-        description: "Diretório do ambiente Terraform"
-        required: true
-        type: string
       oci_region:
         description: "Região OCI"
         required: false
         type: string
         default: "sa-saopaulo-1"
       state_bucket:
-        description: "Nome do bucket de estado remoto"
+        description: "Nome do bucket de estado remoto OCI"
         required: false
         type: string
         default: "solidarytech-tfstate-prod"
-      state_key:
-        description: "Caminho do arquivo .tfstate dentro do bucket"
-        required: false
-        type: string
-        default: "oci-prod/terraform.tfstate"
+    outputs:
+      vcn_id:
+        description: "OCID da VCN provisionada por oci-data"
+        value: ${{ jobs['terraform-oci'].outputs.vcn_id }}
+      lb_subnet_id:
+        description: "OCID da sub-rede pública LB provisionada por oci-data"
+        value: ${{ jobs['terraform-oci'].outputs.lb_subnet_id }}
+      oke_subnet_id:
+        description: "OCID da sub-rede privada OKE provisionada por oci-data"
+        value: ${{ jobs['terraform-oci'].outputs.oke_subnet_id }}
+      db_subnet_id:
+        description: "OCID da sub-rede privada DB provisionada por oci-data"
+        value: ${{ jobs['terraform-oci'].outputs.db_subnet_id }}
+      postgres_private_ip:
+        description: "IP privado do PostgreSQL gerenciado na OCI"
+        value: ${{ jobs['terraform-oci'].outputs.postgres_private_ip }}
+      oke_cluster_id:
+        description: "OCID do cluster OKE provisionado por oci-k8s"
+        value: ${{ jobs['terraform-oci'].outputs.oke_cluster_id }}
     secrets:
       OCI_TENANCY_OCID:
         required: true
@@ -49,9 +73,17 @@ on:
         required: true
 
 jobs:
-  terraform-lifecycle:
-    name: "OCI Infra (${{ inputs.action }})"
+  terraform-oci:
+    name: "OCI (${{ inputs.target }} / ${{ inputs.action }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      vcn_id: ${{ steps.collect-outputs.outputs.vcn_id }}
+      lb_subnet_id: ${{ steps.collect-outputs.outputs.lb_subnet_id }}
+      oke_subnet_id: ${{ steps.collect-outputs.outputs.oke_subnet_id }}
+      db_subnet_id: ${{ steps.collect-outputs.outputs.db_subnet_id }}
+      postgres_private_ip: ${{ steps.collect-outputs.outputs.postgres_private_ip }}
+      oke_cluster_id: ${{ steps.collect-outputs.outputs.oke_cluster_id }}
     env:
       OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
       OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
@@ -60,13 +92,16 @@ jobs:
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
       OCI_CLI_REGION: ${{ inputs.oci_region }}
       TF_STATE_BUCKET: ${{ inputs.state_bucket }}
+      TARGET_ENV: ${{ inputs.target }}
+      TF_ACTION: ${{ inputs.action }}
+      TF_WORKING_DIR: infra/environments/${{ inputs.target }}
+      TF_STATE_KEY: ${{ inputs.target }}/terraform.tfstate
       TF_VAR_tenancy_ocid: ${{ secrets.OCI_TENANCY_OCID }}
       TF_VAR_user_ocid: ${{ secrets.OCI_USER_OCID }}
       TF_VAR_fingerprint: ${{ secrets.OCI_FINGERPRINT }}
       TF_VAR_compartment_ocid: ${{ secrets.OCI_COMPARTMENT_OCID }}
       TF_VAR_region: ${{ inputs.oci_region }}
-      TF_VAR_enable_x86_fallback: ${{ inputs.enable_x86_fallback }}
-
+      SUPPRESS_LABEL_WARNING: "True"
     steps:
       - name: Checkout do código
         id: checkout
@@ -75,98 +110,69 @@ jobs:
       - name: Instalar OCI CLI
         id: cli
         run: |
-          python3 -m pip install --upgrade pip
-          pip install oci-cli
+          python3 -m pip install --quiet --disable-pip-version-check oci-cli
 
-      - name: Preflight & Bootstrap do Backend (OCI Object Storage)
+      - name: Preflight do backend de state (OCI Object Storage)
         id: preflight
         if: github.event_name != 'pull_request'
         run: |
           chmod +x infra/scripts/oci-state-preflight.sh
           ./infra/scripts/oci-state-preflight.sh
 
-      - name: Preflight & Bootstrap de Secrets (OCI Vault)
-        id: secrets_preflight
-        if: github.event_name != 'pull_request'
-        run: |
-          chmod +x infra/scripts/oci-secrets-preflight.sh
-          ./infra/scripts/oci-secrets-preflight.sh
-
       - name: Validar backend existente sem alterações (PR)
         id: preflight_pr
         if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
-
-          NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get \
-            --query 'data' \
-            --raw-output)
-          if ! BUCKET=$(oci --auth api_key --region "${OCI_CLI_REGION}" os bucket get \
+          NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get --query 'data' --raw-output)
+          BUCKET=$(oci --auth api_key --region "${OCI_CLI_REGION}" os bucket get \
             --namespace-name "${NAMESPACE}" \
             --bucket-name "${TF_STATE_BUCKET}" \
-            --query 'data'); then
-            echo "ERRO: Backend '${TF_STATE_BUCKET}' não existe. Execute o workflow de infraestrutura manualmente antes do PR." >&2
-            exit 1
-          fi
-
+            --query 'data')
           BUCKET_COMPARTMENT=$(jq -r '."compartment-id"' <<<"${BUCKET}")
           PUBLIC_ACCESS=$(jq -r '."public-access-type"' <<<"${BUCKET}")
           VERSIONING=$(jq -r '.versioning' <<<"${BUCKET}")
-          if [[ "${BUCKET_COMPARTMENT}" != "${OCI_CLI_COMPARTMENT}" ||
-            "${PUBLIC_ACCESS}" != "NoPublicAccess" ||
-            "${VERSIONING}" != "Enabled" ]]; then
-            echo "ERRO: Backend existente não atende compartment, privacidade e versionamento esperados." >&2
+          if [[ "${BUCKET_COMPARTMENT}" != "${OCI_CLI_COMPARTMENT}" || \
+                "${PUBLIC_ACCESS}" != "NoPublicAccess" || "${VERSIONING}" != "Enabled" ]]; then
+            echo "ERRO: Backend existente não atende conformidade esperada." >&2
             exit 1
           fi
-
           {
             echo "namespace=${NAMESPACE}"
             echo "bucket=${TF_STATE_BUCKET}"
             echo "region=${OCI_CLI_REGION}"
-          } >>"${GITHUB_OUTPUT}"
+          } >> "${GITHUB_OUTPUT}"
 
-      - name: Validar secret PostgreSQL existente sem alterações (PR)
+      - name: Preflight de Secrets (OCI Vault — apenas oci-data)
+        id: secrets_preflight
+        if: inputs.target == 'oci-data' && github.event_name != 'pull_request'
+        run: |
+          chmod +x infra/scripts/oci-secrets-preflight.sh
+          ./infra/scripts/oci-secrets-preflight.sh
+
+      - name: Validar secret PostgreSQL existente sem alterações (PR oci-data)
         id: secrets_preflight_pr
-        if: github.event_name == 'pull_request'
+        if: inputs.target == 'oci-data' && github.event_name == 'pull_request'
         run: |
           set -euo pipefail
-          VAULTS=$(oci --auth api_key --region "${OCI_CLI_REGION}" kms management vault list \
-            --compartment-id "${OCI_CLI_COMPARTMENT}" \
-            --all \
-            --query 'data')
-          MATCHING_VAULTS=$(jq -c \
-            '[.[] | select(."display-name" == "solidarytech-vault-prod")]' <<<"${VAULTS}")
-          VAULT_COUNT=$(jq 'length' <<<"${MATCHING_VAULTS}")
-          if [[ "${VAULT_COUNT}" -ne 1 ]]; then
-            echo "ERRO: Vault solidarytech-vault-prod ausente ou ambíguo; execute o preflight manual antes do PR." >&2
+          VAULT_ID=$(oci --auth api_key --region "${OCI_CLI_REGION}" kms management vault list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" --all \
+            --query 'data[?"display-name"==`solidarytech-vault-prod` && "lifecycle-state"==`ACTIVE`] | [0].id' \
+            --raw-output)
+          if [[ -z "${VAULT_ID}" || "${VAULT_ID}" == "null" ]]; then
+            echo "ERRO: Vault solidarytech-vault-prod ACTIVE não encontrado." >&2
             exit 1
           fi
-
-          VAULT_ID=$(jq -r '.[0].id' <<<"${MATCHING_VAULTS}")
-          VAULT=$(oci --auth api_key --region "${OCI_CLI_REGION}" kms management vault get \
-            --vault-id "${VAULT_ID}" \
-            --query 'data')
-          if [[ "$(jq -r '."lifecycle-state"' <<<"${VAULT}")" != "ACTIVE" ]]; then
-            echo "ERRO: Vault solidarytech-vault-prod não está ACTIVE." >&2
+          SECRET_ID=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" --vault-id "${VAULT_ID}" \
+            --name solidarytech-postgres-password --all \
+            --query 'data[?"secret-name"==`solidarytech-postgres-password` && "lifecycle-state"==`ACTIVE`] | [0].id' \
+            --raw-output)
+          if [[ -z "${SECRET_ID}" || "${SECRET_ID}" == "null" ]]; then
+            echo "ERRO: Secret solidarytech-postgres-password ACTIVE não encontrado." >&2
             exit 1
           fi
-
-          SECRETS=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret list \
-            --compartment-id "${OCI_CLI_COMPARTMENT}" \
-            --vault-id "${VAULT_ID}" \
-            --name solidarytech-postgres-password \
-            --all \
-            --query 'data')
-          MATCHING_SECRETS=$(jq -c \
-            '[.[] | select(."secret-name" == "solidarytech-postgres-password" and ."lifecycle-state" == "ACTIVE")]' \
-            <<<"${SECRETS}")
-          SECRET_COUNT=$(jq 'length' <<<"${MATCHING_SECRETS}")
-          if [[ "${SECRET_COUNT}" -ne 1 ]]; then
-            echo "ERRO: Secret PostgreSQL ACTIVE ausente ou ambíguo; execute o preflight manual antes do PR." >&2
-            exit 1
-          fi
-
-          echo "secret_id=$(jq -r '.[0].id' <<<"${MATCHING_SECRETS}")" >>"${GITHUB_OUTPUT}"
+          echo "secret_id=${SECRET_ID}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Terraform (1.12.0+ para backend nativo OCI)
         id: setup-terraform
@@ -174,64 +180,129 @@ jobs:
         with:
           terraform_version: "1.12.0"
 
-      - name: Preparar credencial e inicializar Terraform
+      - name: Preparar credencial OCI, inicializar Terraform e resolver rede
         id: init
-        working-directory: ${{ inputs.working_directory }}
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          INPUT_VCN_ID: ${{ inputs.vcn_id }}
+          INPUT_LB_SUBNET_ID: ${{ inputs.lb_subnet_id }}
+          INPUT_OKE_SUBNET_ID: ${{ inputs.oke_subnet_id }}
+          DB_SECRET_ID: ${{ steps.secrets_preflight.outputs.secret_id || steps.secrets_preflight_pr.outputs.secret_id }}
         run: |
-          mkdir -p ~/.oci
-          printf "%s\n" "$OCI_CLI_KEY_CONTENT" > ~/.oci/oci_api_key.pem
-          chmod 600 ~/.oci/oci_api_key.pem
+          set -euo pipefail
+          set +x
+          mkdir -m 700 -p "${HOME}/.oci"
+          umask 077
+          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${HOME}/.oci/oci_api_key.pem"
+          chmod 600 "${HOME}/.oci/oci_api_key.pem"
 
-          export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
-          export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
-          export OCI_TENANCY_OCID="$OCI_CLI_TENANCY"
-          export OCI_USER_OCID="$OCI_CLI_USER"
-          export OCI_FINGERPRINT="$OCI_CLI_FINGERPRINT"
-          export OCI_REGION="$OCI_CLI_REGION"
+          {
+            echo "TF_VAR_private_key_path=${HOME}/.oci/oci_api_key.pem"
+            echo "OCI_PRIVATE_KEY_PATH=${HOME}/.oci/oci_api_key.pem"
+            echo "OCI_TENANCY_OCID=${OCI_CLI_TENANCY}"
+            echo "OCI_USER_OCID=${OCI_CLI_USER}"
+            echo "OCI_FINGERPRINT=${OCI_CLI_FINGERPRINT}"
+            echo "OCI_REGION=${OCI_CLI_REGION}"
+          } >> "${GITHUB_ENV}"
+
+          if [[ "${TARGET_ENV}" == "oci-data" && -n "${DB_SECRET_ID}" ]]; then
+            echo "TF_VAR_db_secret_id=${DB_SECRET_ID}" >> "${GITHUB_ENV}"
+          fi
+
+          export OCI_PRIVATE_KEY_PATH="${HOME}/.oci/oci_api_key.pem"
+          export OCI_TENANCY_OCID="${OCI_CLI_TENANCY}"
+          export OCI_USER_OCID="${OCI_CLI_USER}"
+          export OCI_FINGERPRINT="${OCI_CLI_FINGERPRINT}"
+          export OCI_REGION="${OCI_CLI_REGION}"
 
           terraform init -input=false \
             -backend-config="namespace=${{ steps.preflight.outputs.namespace || steps.preflight_pr.outputs.namespace }}" \
             -backend-config="bucket=${{ steps.preflight.outputs.bucket || steps.preflight_pr.outputs.bucket }}" \
-            -backend-config="key=${{ inputs.state_key }}" \
+            -backend-config="key=${TF_STATE_KEY}" \
             -backend-config="region=${{ steps.preflight.outputs.region || steps.preflight_pr.outputs.region }}"
 
-      - name: Terraform Validate & Plan
+          HAS_RESOURCES="true"
+          if [[ "${TF_ACTION}" == "destroy-finops" || "${TF_ACTION}" == "destroy-all" ]]; then
+            if [[ -z "$(terraform state list 2>/dev/null || true)" ]]; then
+              HAS_RESOURCES="false"
+              echo "State '${TF_STATE_KEY}' já está vazio; destroy será ignorado com sucesso."
+            fi
+          fi
+          echo "has_resources=${HAS_RESOURCES}" >> "${GITHUB_OUTPUT}"
+
+          if [[ "${TARGET_ENV}" == "oci-k8s" ]]; then
+            RESOLVED_VCN="${INPUT_VCN_ID}"
+            RESOLVED_LB="${INPUT_LB_SUBNET_ID}"
+            RESOLVED_OKE="${INPUT_OKE_SUBNET_ID}"
+
+            if [[ -z "${RESOLVED_VCN}" ]]; then
+              RESOLVED_VCN=$(oci --auth api_key --region "${OCI_CLI_REGION}" network vcn list \
+                --compartment-id "${OCI_CLI_COMPARTMENT}" \
+                --display-name "solidarytech-vcn" \
+                --lifecycle-state AVAILABLE \
+                --query 'data[0].id' --raw-output 2>/dev/null || true)
+              [[ "${RESOLVED_VCN}" == "null" ]] && RESOLVED_VCN=""
+            fi
+            if [[ -n "${RESOLVED_VCN}" && -z "${RESOLVED_LB}" ]]; then
+              RESOLVED_LB=$(oci --auth api_key --region "${OCI_CLI_REGION}" network subnet list \
+                --compartment-id "${OCI_CLI_COMPARTMENT}" \
+                --vcn-id "${RESOLVED_VCN}" \
+                --display-name "solidarytech-subnet-public-lb" \
+                --lifecycle-state AVAILABLE \
+                --query 'data[0].id' --raw-output 2>/dev/null || true)
+              [[ "${RESOLVED_LB}" == "null" ]] && RESOLVED_LB=""
+            fi
+            if [[ -n "${RESOLVED_VCN}" && -z "${RESOLVED_OKE}" ]]; then
+              RESOLVED_OKE=$(oci --auth api_key --region "${OCI_CLI_REGION}" network subnet list \
+                --compartment-id "${OCI_CLI_COMPARTMENT}" \
+                --vcn-id "${RESOLVED_VCN}" \
+                --display-name "solidarytech-subnet-private-oke" \
+                --lifecycle-state AVAILABLE \
+                --query 'data[0].id' --raw-output 2>/dev/null || true)
+              [[ "${RESOLVED_OKE}" == "null" ]] && RESOLVED_OKE=""
+            fi
+
+            if [[ "${HAS_RESOURCES}" == "true" ]]; then
+              if [[ -z "${RESOLVED_VCN}" || -z "${RESOLVED_LB}" || -z "${RESOLVED_OKE}" ]]; then
+                echo "ERRO: OCIDs de rede (vcn_id, lb_subnet_id, oke_subnet_id) não encontrados para oci-k8s." >&2
+                exit 1
+              fi
+              {
+                echo "TF_VAR_vcn_id=${RESOLVED_VCN}"
+                echo "TF_VAR_lb_subnet_id=${RESOLVED_LB}"
+                echo "TF_VAR_oke_subnet_id=${RESOLVED_OKE}"
+              } >> "${GITHUB_ENV}"
+            fi
+          fi
+
+      - name: Terraform Validate e Plan
         id: plan
         if: inputs.action == 'plan' || inputs.action == 'apply'
-        working-directory: ${{ inputs.working_directory }}
-        env:
-          ACTION: ${{ inputs.action }}
+        working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
-          export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
-          export OCI_TENANCY_OCID="$OCI_CLI_TENANCY"
-          export OCI_USER_OCID="$OCI_CLI_USER"
-          export OCI_FINGERPRINT="$OCI_CLI_FINGERPRINT"
-          export OCI_REGION="$OCI_CLI_REGION"
-          export TF_VAR_db_secret_id="${{ steps.secrets_preflight.outputs.secret_id || steps.secrets_preflight_pr.outputs.secret_id }}"
-
+          set -euo pipefail
           terraform validate
-          if [[ "$ACTION" == "plan" ]]; then
+          if [[ "${TF_ACTION}" == "plan" ]]; then
             terraform plan -input=false -out=tfplan
           fi
 
-      - name: Terraform Apply
-        id: apply
-        if: inputs.action == 'apply' && github.event_name != 'pull_request'
-        working-directory: ${{ inputs.working_directory }}
+      - name: Terraform Apply (oci-data)
+        id: apply-data
+        if: inputs.target == 'oci-data' && inputs.action == 'apply' && github.event_name != 'pull_request'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform apply -auto-approve -input=false
+
+      - name: Terraform Apply com fallback de capacidade (oci-k8s)
+        id: apply-k8s
+        if: inputs.target == 'oci-k8s' && inputs.action == 'apply' && github.event_name != 'pull_request'
+        working-directory: ${{ env.TF_WORKING_DIR }}
         env:
-          ALLOW_PAID_FALLBACK: ${{ inputs.allow_paid_fallback || inputs.enable_x86_fallback }}
+          ALLOW_PAID_FALLBACK: ${{ inputs.allow_paid_fallback }}
         run: |
           set -euo pipefail
           set +x
-
-          export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
-          export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
-          export OCI_TENANCY_OCID="$OCI_CLI_TENANCY"
-          export OCI_USER_OCID="$OCI_CLI_USER"
-          export OCI_FINGERPRINT="$OCI_CLI_FINGERPRINT"
-          export OCI_REGION="$OCI_CLI_REGION"
-          export TF_VAR_db_secret_id="${{ steps.secrets_preflight.outputs.secret_id }}"
 
           printf "| Shape | OCPUs | Memória | Classe | Resultado |\n|---|---:|---:|---|---|\n" > /tmp/tf_apply_attempts.md
           candidate_shapes=(
@@ -245,7 +316,6 @@ jobs:
           candidate_memory_gb=(12 8 12 12 12)
           candidate_cost_modes=(always-free always-free ondemand ondemand ondemand)
           winner=false
-          paid_candidates_skipped=false
 
           for index in "${!candidate_shapes[@]}"; do
             shape="${candidate_shapes[$index]}"
@@ -253,534 +323,207 @@ jobs:
             memory_gb="${candidate_memory_gb[$index]}"
             cost_mode="${candidate_cost_modes[$index]}"
 
-            if [[ "$cost_mode" == "ondemand" && "${ALLOW_PAID_FALLBACK,,}" != "true" ]]; then
-              paid_candidates_skipped=true
+            if [[ "${cost_mode}" == "ondemand" && "${ALLOW_PAID_FALLBACK,,}" != "true" ]]; then
               break
             fi
 
             echo "Tentando ${shape} (${ocpus} OCPU(s), ${memory_gb} GB, ${cost_mode})."
             set +e
             TF_VAR_enable_x86_fallback=false \
-              TF_VAR_worker_shape="$shape" \
-              TF_VAR_worker_ocpus="$ocpus" \
-              TF_VAR_worker_memory_gb="$memory_gb" \
+              TF_VAR_worker_shape="${shape}" \
+              TF_VAR_worker_ocpus="${ocpus}" \
+              TF_VAR_worker_memory_gb="${memory_gb}" \
               terraform apply -auto-approve -input=false 2>&1 | tee /tmp/tf_apply.log
             pipeline_status=("${PIPESTATUS[@]}")
             set -e
             apply_status="${pipeline_status[0]}"
-            tee_status="${pipeline_status[1]}"
 
-            if [[ "$apply_status" -eq 0 ]]; then
-              image_source_name="$(terraform output -raw oke_node_image_source_name)"
-              printf "| `%s` | %s | %s GB | %s | sucesso |\n" \
-                "$shape" "$ocpus" "$memory_gb" "$cost_mode" >> /tmp/tf_apply_attempts.md
-              {
-                echo "### Worker Node selecionado"
-                echo ""
-                echo "- Shape: \`$shape\`"
-                echo "- OCPUs: \`$ocpus\`"
-                echo "- Memória: \`${memory_gb} GB\`"
-                echo "- Imagem OKE: \`$image_source_name\`"
-                if [[ "$tee_status" -ne 0 ]]; then
-                  echo "- Aviso: \`tee\` terminou com código \`$tee_status\`; o Terraform apply concluiu com sucesso."
-                fi
-                if [[ "$cost_mode" == "ondemand" ]]; then
-                  echo ""
-                  echo "> Aviso FinOps: o shape selecionado é sob demanda e pode gerar custos. Destrua o ambiente após a demonstração."
-                fi
-                echo ""
-              } > /tmp/tf_outputs.md
-
-              echo "### Outputs Provisionados" >> /tmp/tf_outputs.md
-              echo '```json' >> /tmp/tf_outputs.md
-              terraform output -json >> /tmp/tf_outputs.md
-              echo '```' >> /tmp/tf_outputs.md
+            if [[ "${apply_status}" -eq 0 ]]; then
+              printf "| \`%s\` | %s | %s GB | %s | sucesso |\n" \
+                "${shape}" "${ocpus}" "${memory_gb}" "${cost_mode}" >> /tmp/tf_apply_attempts.md
               winner=true
               break
             fi
 
-            if capacity_reason="$(awk '
-              function finish() {
-                if (in_error && has_capacity && has_node_pool && !found) {
-                  print capacity_line
-                  found = 1
-                }
-              }
-              /Error:/ {
-                finish()
-                in_error = 1
-                has_capacity = 0
-                has_node_pool = 0
-                capacity_line = ""
-                next
-              }
-              in_error && /Out of host capacity|LimitExceeded/ {
-                has_capacity = 1
-                capacity_line = $0
-              }
-              in_error && /with .*oci_containerengine_node_pool\.arm64_pool/ {
-                has_node_pool = 1
-              }
-              END {
-                finish()
-                if (!found) {
-                  exit 1
-                }
-              }
-            ' /tmp/tf_apply.log)"; then
-              reason="$(printf '%s' "$capacity_reason" | sed 's/^[[:space:]]*//' | tr '|' '/' | cut -c1-400)"
-              printf "| `%s` | %s | %s GB | %s | capacidade/cota: %s |\n" \
-                "$shape" "$ocpus" "$memory_gb" "$cost_mode" "$reason" >> /tmp/tf_apply_attempts.md
-              echo "Falha de capacidade/cota no node_pool; limpando o estado do pool antes da próxima tentativa."
+            if grep -qE 'Out of host capacity|LimitExceeded' /tmp/tf_apply.log && \
+               grep -q 'oci_containerengine_node_pool\.arm64_pool' /tmp/tf_apply.log; then
+              printf "| \`%s\` | %s | %s GB | %s | capacidade/cota esgotada |\n" \
+                "${shape}" "${ocpus}" "${memory_gb}" "${cost_mode}" >> /tmp/tf_apply_attempts.md
               terraform taint module.oke.oci_containerengine_node_pool.arm64_pool || true
               continue
             fi
 
-            reason="$(grep -E 'Error:|Service error:' /tmp/tf_apply.log | tail -n 1 | sed 's/^[[:space:]]*//' | tr '|' '/' | cut -c1-400 || true)"
-            printf "| `%s` | %s | %s GB | %s | erro não retentável: %s |\n" \
-              "$shape" "$ocpus" "$memory_gb" "$cost_mode" "$reason" >> /tmp/tf_apply_attempts.md
-            echo "Terraform apply falhou com erro não relacionado a capacidade/cota (exit ${apply_status}); interrompendo." >&2
+            printf "| \`%s\` | %s | %s GB | %s | erro não retentável |\n" \
+              "${shape}" "${ocpus}" "${memory_gb}" "${cost_mode}" >> /tmp/tf_apply_attempts.md
             exit 1
           done
 
-          if [[ "$winner" != "true" ]]; then
-            if [[ "$paid_candidates_skipped" == "true" ]]; then
-              echo "Candidatos sob demanda não tentados: allow_paid_fallback=false." >> /tmp/tf_apply_attempts.md
-            fi
-            echo "Nenhum candidato de Worker Node foi provisionado com sucesso." >&2
+          if [[ "${winner}" != "true" ]]; then
+            echo "ERRO: Nenhum candidato de Worker Node OKE foi provisionado." >&2
             exit 1
           fi
 
-      - name: Setup Helm para remoção do Ingress
+      - name: Exportar outputs oficiais do ambiente OCI
+        id: collect-outputs
+        if: inputs.action == 'apply' && github.event_name != 'pull_request'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          OUTPUTS=$(terraform output -json)
+          {
+            echo "vcn_id=$(jq -r '.vcn_id.value // empty' <<<"${OUTPUTS}")"
+            echo "lb_subnet_id=$(jq -r '.lb_subnet_id.value // empty' <<<"${OUTPUTS}")"
+            echo "oke_subnet_id=$(jq -r '.oke_subnet_id.value // empty' <<<"${OUTPUTS}")"
+            echo "db_subnet_id=$(jq -r '.db_subnet_id.value // empty' <<<"${OUTPUTS}")"
+            echo "postgres_private_ip=$(jq -r '.postgres_private_ip.value // empty' <<<"${OUTPUTS}")"
+            echo "oke_cluster_id=$(jq -r '.oke_cluster_id.value // empty' <<<"${OUTPUTS}")"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Helm para remoção preventiva do Ingress (oci-k8s)
         id: setup-helm
-        if: inputs.action == 'destroy' && github.event_name != 'pull_request'
+        if: inputs.target == 'oci-k8s' && (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all') && steps.init.outputs.has_resources == 'true'
         uses: azure/setup-helm@v4
         with:
           version: v3.16.4
 
-      - name: Remover Load Balancer do Ingress antes do destroy
+      - name: Remover Load Balancer do Ingress antes do destroy (oci-k8s)
         id: remove-ingress
-        if: inputs.action == 'destroy' && github.event_name != 'pull_request'
-        working-directory: ${{ inputs.working_directory }}
+        if: inputs.target == 'oci-k8s' && (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all') && steps.init.outputs.has_resources == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
         run: |
           set -euo pipefail
           set +x
           umask 077
 
-          export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
-          export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
-          export OCI_TENANCY_OCID="$OCI_CLI_TENANCY"
-          export OCI_USER_OCID="$OCI_CLI_USER"
-          export OCI_FINGERPRINT="$OCI_CLI_FINGERPRINT"
-          export OCI_REGION="$OCI_CLI_REGION"
-
-          TERRAFORM_OUTPUTS=$(terraform output -json)
-          OKE_CLUSTER_ID=$(jq -r '.oke_cluster_id.value // empty' <<<"${TERRAFORM_OUTPUTS}")
+          OKE_CLUSTER_ID=$(terraform output -raw oke_cluster_id 2>/dev/null || true)
           if [[ -z "${OKE_CLUSTER_ID}" ]]; then
-            echo "Output oke_cluster_id ausente; nenhum cluster identificado para a limpeza preventiva."
+            echo "Output oke_cluster_id ausente; prosseguindo com destroy."
             exit 0
           fi
 
-          CLUSTER=$(oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster get \
-            --cluster-id "${OKE_CLUSTER_ID}" \
-            --query 'data')
-          CLUSTER_STATE=$(jq -r '."lifecycle-state"' <<<"${CLUSTER}")
+          CLUSTER_STATE=$(oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster get \
+            --cluster-id "${OKE_CLUSTER_ID}" --query 'data."lifecycle-state"' --raw-output 2>/dev/null || true)
           if [[ "${CLUSTER_STATE}" != "ACTIVE" ]]; then
             echo "Cluster OKE não está ACTIVE (${CLUSTER_STATE}); nenhum Ingress a remover."
             exit 0
           fi
 
-          is_ipv4() {
-            python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
-              "$1" >/dev/null 2>&1
-          }
-
-          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com \
-            | tr -d '[:space:]') || RUNNER_IP=""
-          if ! is_ipv4 "${RUNNER_IP}"; then
-            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip \
-              | tr -d '[:space:]') || RUNNER_IP=""
-          fi
-          if ! is_ipv4 "${RUNNER_IP}"; then
-            echo "ERRO: Não foi possível obter um IPv4 público válido para o runner." >&2
-            exit 1
-          fi
+          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || \
+            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]')
           RUNNER_CIDR="${RUNNER_IP}/32"
 
-          SECURITY_LISTS=$(oci network security-list list \
+          SECURITY_LIST_ID=$(oci network security-list list \
             --compartment-id "${OCI_CLI_COMPARTMENT}" \
             --display-name "solidarytech-sl-public-lb" \
-            --lifecycle-state AVAILABLE \
-            --all \
-            --query 'data')
-          MATCHING_SECURITY_LISTS=$(jq -c \
-            '[.[] | select(."display-name" == "solidarytech-sl-public-lb" and ."lifecycle-state" == "AVAILABLE")]' \
-            <<<"${SECURITY_LISTS}")
-          SECURITY_LIST_COUNT=$(jq 'length' <<<"${MATCHING_SECURITY_LISTS}")
-          if [[ "${SECURITY_LIST_COUNT}" -ne 1 ]]; then
-            echo "ERRO: Esperada exatamente uma Security List AVAILABLE 'solidarytech-sl-public-lb'; encontradas: ${SECURITY_LIST_COUNT}." >&2
-            exit 1
-          fi
-          SECURITY_LIST_ID=$(jq -r '.[0].id' <<<"${MATCHING_SECURITY_LISTS}")
-          RUNNER_RULE_DESCRIPTION="temp-gh-runner-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          RULES_HELPER="${RUNNER_TEMP}/solidarytech-security-list-rules.py"
-          RULES_SOURCE_FILE="${RUNNER_TEMP}/solidarytech-ingress-rules-source.json"
-          RULES_CURRENT_FILE="${RUNNER_TEMP}/solidarytech-ingress-rules-current.json"
-          RULES_UPDATE_FILE="${RUNNER_TEMP}/solidarytech-ingress-rules-update.json"
+            --lifecycle-state AVAILABLE --all --query 'data[0].id' --raw-output)
+          RULE_DESC="temp-oci-destroy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          SOURCE_FILE="${RUNNER_TEMP}/oci-destroy-sl-source.json"
+          CURRENT_FILE="${RUNNER_TEMP}/oci-destroy-sl-current.json"
+          UPDATE_FILE="${RUNNER_TEMP}/oci-destroy-sl-update.json"
 
-          cat > "${RULES_HELPER}" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          def is_runner_rule(rule, runner_cidr):
-              tcp_options = rule.get("tcp-options") or {}
-              destination = tcp_options.get("destination-port-range") or {}
-              return (
-                  rule.get("source") == runner_cidr
-                  and str(rule.get("protocol")) == "6"
-                  and rule.get("source-type", "CIDR_BLOCK") == "CIDR_BLOCK"
-                  and not rule.get("is-stateless", False)
-                  and destination.get("min") == 6443
-                  and destination.get("max") == 6443
-              )
-
-          def is_temporary_rule(rule):
-              tcp_options = rule.get("tcp-options") or {}
-              destination = tcp_options.get("destination-port-range") or {}
-              description = rule.get("description") or ""
-              return (
-                  description.startswith("temp-gh-runner-")
-                  and str(rule.get("protocol")) == "6"
-                  and destination.get("min") == 6443
-                  and destination.get("max") == 6443
-              )
-
-          def convert_port_options(options):
-              if not isinstance(options, dict):
-                  return None
-              converted = {}
-              for old_name, new_name in (
-                  ("destination-port-range", "destinationPortRange"),
-                  ("source-port-range", "sourcePortRange"),
-              ):
-                  port_range = options.get(old_name)
-                  if isinstance(port_range, dict):
-                      converted[new_name] = {
-                          key: port_range[key]
-                          for key in ("min", "max")
-                          if port_range.get(key) is not None
-                      }
-              return converted or None
-
-          def convert_rule(rule):
-              converted = {
-                  "isStateless": rule.get("is-stateless", False),
-                  "protocol": rule["protocol"],
-              }
-              for old_name, new_name in (
-                  ("description", "description"),
-                  ("source", "source"),
-                  ("source-type", "sourceType"),
-              ):
-                  if rule.get(old_name) is not None:
-                      converted[new_name] = rule[old_name]
-              icmp_options = rule.get("icmp-options")
-              if isinstance(icmp_options, dict):
-                  converted["icmpOptions"] = {
-                      key: icmp_options[key]
-                      for key in ("type", "code")
-                      if icmp_options.get(key) is not None
-                  }
-              for old_name, new_name in (
-                  ("tcp-options", "tcpOptions"),
-                  ("udp-options", "udpOptions"),
-              ):
-                  options = convert_port_options(rule.get(old_name))
-                  if options:
-                      converted[new_name] = options
-              return converted
-
-          mode, source_file, update_file, runner_cidr, runner_description, *extra = sys.argv[1:]
-          rules = json.loads(Path(source_file).read_text())
-          if rules is None:
-              rules = []
-          if not isinstance(rules, list):
-              raise SystemExit("Ingress rules OCI CLI não retornou uma lista.")
-
-          if mode == "add":
-              orphan_rules = [rule for rule in rules if is_temporary_rule(rule)]
-              rules = [rule for rule in rules if not is_temporary_rule(rule)]
-              rule_exists = any(is_runner_rule(rule, runner_cidr) for rule in rules)
-              update_rules = [convert_rule(rule) for rule in rules]
-              if not rule_exists:
-                  update_rules.append({
-                      "description": runner_description,
-                      "isStateless": False,
-                      "protocol": "6",
-                      "source": runner_cidr,
-                      "sourceType": "CIDR_BLOCK",
-                      "tcpOptions": {
-                          "destinationPortRange": {"min": 6443, "max": 6443}
-                      },
-                  })
-              Path(update_file).write_text(json.dumps(update_rules))
-              print(json.dumps({
-                  "rule_added": not rule_exists,
-                  "orphan_rules_removed": len(orphan_rules),
-              }))
-          elif mode == "remove":
-              rule_added = extra[0] == "true"
-              def should_remove(rule):
-                  description = rule.get("description") or ""
-                  return is_temporary_rule(rule) or (
-                      rule_added
-                      and is_runner_rule(rule, runner_cidr)
-                      and (
-                          description == runner_description
-                          or description.startswith("temp-gh-runner-")
-                      )
-                  )
-
-              matching_rules = [rule for rule in rules if should_remove(rule)]
-              rules = [rule for rule in rules if not should_remove(rule)]
-              Path(update_file).write_text(
-                  json.dumps([convert_rule(rule) for rule in rules])
-              )
-              print(len(matching_rules))
-          else:
-              raise SystemExit(f"Modo de operação inválido: {mode}")
-          PY
-          chmod 600 "${RULES_HELPER}"
-
-          cleanup_security_list() {
-            local exit_status=$?
+          revoke_sl() {
+            local rc=$?
             trap - EXIT
             set +e
-
-            if [[ -n "${SECURITY_LIST_ID:-}" && -f "${RULES_HELPER:-}" ]]; then
-              local revoked=0
+            if [[ -n "${SECURITY_LIST_ID:-}" ]]; then
               for attempt in 1 2 3; do
-                if ! CURRENT_RULES=$(oci network security-list get \
-                  --security-list-id "${SECURITY_LIST_ID}" \
-                  --query 'data."ingress-security-rules"'); then
-                  echo "Falha ao ler regras para revogação (tentativa ${attempt}/3)." >&2
-                  sleep $((attempt * 5))
-                  continue
-                fi
-                printf '%s\n' "${CURRENT_RULES}" > "${RULES_CURRENT_FILE}"
-
-                if ! REMOVED_COUNT=$(python3 "${RULES_HELPER}" remove \
-                  "${RULES_CURRENT_FILE}" \
-                  "${RULES_UPDATE_FILE}" \
-                  "${RUNNER_CIDR}" \
-                  "${RUNNER_RULE_DESCRIPTION}" \
-                  "${RUNNER_RULE_ADDED:-false}"); then
-                  echo "Falha ao processar regras para revogação (tentativa ${attempt}/3)." >&2
-                  sleep $((attempt * 5))
-                  continue
-                fi
-                if [[ "${REMOVED_COUNT}" -eq 0 ]]; then
-                  echo "A regra temporária do runner já está ausente; estado preservado."
-                  revoked=1
+                SL_JSON=$(oci network security-list get --security-list-id "${SECURITY_LIST_ID}")
+                ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+                jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${CURRENT_FILE}"
+                REMOVED=$(python3 "${SECURITY_LIST_HELPER}" remove "${CURRENT_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
+                if [[ "${REMOVED:-0}" -eq 0 ]]; then
                   break
                 fi
-
-                if oci network security-list update \
-                  --security-list-id "${SECURITY_LIST_ID}" \
-                  --ingress-security-rules "file://${RULES_UPDATE_FILE}" \
-                  --force \
-                  --wait-for-state AVAILABLE \
-                  --max-wait-seconds 180 \
-                  >/dev/null; then
-                  echo "A regra temporária do runner foi revogada."
-                  revoked=1
+                if oci network security-list update --security-list-id "${SECURITY_LIST_ID}" \
+                  --ingress-security-rules "file://${UPDATE_FILE}" --if-match "${ETAG}" \
+                  --force --wait-for-state AVAILABLE --max-wait-seconds 180 >/dev/null; then
                   break
                 fi
-                echo "Falha ao atualizar a Security List para revogar o acesso (tentativa ${attempt}/3)." >&2
                 sleep $((attempt * 5))
               done
-
-              if [[ "${revoked}" -ne 1 ]]; then
-                echo "ERRO: Não foi possível confirmar a revogação do acesso temporário após três tentativas." >&2
-                if [[ "${exit_status}" -eq 0 ]]; then
-                  exit_status=1
-                fi
-              fi
             fi
-
-            rm -f \
-              "${RULES_HELPER:-}" \
-              "${RULES_SOURCE_FILE:-}" \
-              "${RULES_CURRENT_FILE:-}" \
-              "${RULES_UPDATE_FILE:-}"
-            exit "${exit_status}"
+            rm -f -- "${SOURCE_FILE}" "${CURRENT_FILE}" "${UPDATE_FILE}"
+            exit "${rc}"
           }
-          trap cleanup_security_list EXIT
+          trap revoke_sl EXIT
 
-          CURRENT_RULES=$(oci network security-list get \
-            --security-list-id "${SECURITY_LIST_ID}" \
-            --query 'data."ingress-security-rules"')
-          printf '%s\n' "${CURRENT_RULES}" > "${RULES_SOURCE_FILE}"
-          RUNNER_RULE_RESULT=$(python3 "${RULES_HELPER}" add \
-            "${RULES_SOURCE_FILE}" \
-            "${RULES_UPDATE_FILE}" \
-            "${RUNNER_CIDR}" \
-            "${RUNNER_RULE_DESCRIPTION}")
-          RUNNER_RULE_ADDED=$(jq -r '.rule_added' <<<"${RUNNER_RULE_RESULT}")
-          ORPHAN_RULES_REMOVED=$(jq -r '.orphan_rules_removed' <<<"${RUNNER_RULE_RESULT}")
+          for attempt in 1 2 3; do
+            SL_JSON=$(oci network security-list get --security-list-id "${SECURITY_LIST_ID}")
+            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${SOURCE_FILE}"
+            RES=$(python3 "${SECURITY_LIST_HELPER}" add "${SOURCE_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
+            if [[ "$(jq -r '.rule_added' <<<"${RES}")" == "false" ]]; then
+              break
+            fi
+            if oci network security-list update --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" --if-match "${ETAG}" \
+              --force --wait-for-state AVAILABLE --max-wait-seconds 180 >/dev/null; then
+              break
+            fi
+            sleep $((attempt * 5))
+          done
 
-          if [[ "${RUNNER_RULE_ADDED}" == "true" || "${ORPHAN_RULES_REMOVED}" -gt 0 ]]; then
-            oci network security-list update \
-              --security-list-id "${SECURITY_LIST_ID}" \
-              --ingress-security-rules "file://${RULES_UPDATE_FILE}" \
-              --force \
-              --wait-for-state AVAILABLE \
-              --max-wait-seconds 180 \
-              >/dev/null
-            echo "Regras temporárias anteriores removidas; acesso desta execução configurado."
+          mkdir -m 700 -p "${HOME}/.kube"
+          oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
+            --cluster-id "${OKE_CLUSTER_ID}" --file "${HOME}/.kube/config" --overwrite \
+            --token-version 2.0.0 --kube-endpoint PUBLIC_ENDPOINT >/dev/null
+          chmod 600 "${HOME}/.kube/config"
+          helm uninstall traefik -n traefik --ignore-not-found --wait --timeout 10m || true
+          helm uninstall ingress-nginx -n ingress-nginx --ignore-not-found --wait --timeout 10m || true
+
+      - name: Terraform Destroy (destroy-finops ou destroy-all)
+        id: destroy
+        if: (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all') && github.event_name != 'pull_request' && steps.init.outputs.has_resources == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET_ENV}" == "oci-data" && "${TF_ACTION}" == "destroy-finops" ]]; then
+            if [[ -n "$(terraform state list module.postgres 2>/dev/null || true)" ]]; then
+              echo "Modo destroy-finops em oci-data: removendo apenas module.postgres (preservando VCN, sub-redes, gateways, Security Lists e IAM policy)."
+              terraform destroy -target=module.postgres -input=false -auto-approve
+            else
+              echo "module.postgres já está ausente no state oci-data; rede e IAM policy preservadas."
+            fi
           else
-            echo "A regra equivalente já existia; nenhuma alteração foi necessária."
+            terraform destroy -input=false -auto-approve
           fi
 
-          mkdir -p "${HOME}/.kube"
-          chmod 700 "${HOME}/.kube"
-          oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
-            --cluster-id "${OKE_CLUSTER_ID}" \
-            --file "${HOME}/.kube/config" \
-            --overwrite \
-            --token-version 2.0.0 \
-            --kube-endpoint PUBLIC_ENDPOINT
-          chmod 600 "${HOME}/.kube/config"
-          helm uninstall traefik \
-            -n traefik \
-            --ignore-not-found \
-            --wait \
-            --timeout 10m
-          helm uninstall ingress-nginx \
-            -n ingress-nginx \
-            --ignore-not-found \
-            --wait \
-            --timeout 10m
-
-      - name: Terraform Destroy
-        id: destroy
-        if: inputs.action == 'destroy' && github.event_name != 'pull_request'
-        working-directory: ${{ inputs.working_directory }}
-        run: |
-          export TF_VAR_private_key_path="$HOME/.oci/oci_api_key.pem"
-          export OCI_PRIVATE_KEY_PATH="$HOME/.oci/oci_api_key.pem"
-          export OCI_TENANCY_OCID="$OCI_CLI_TENANCY"
-          export OCI_USER_OCID="$OCI_CLI_USER"
-          export OCI_FINGERPRINT="$OCI_CLI_FINGERPRINT"
-          export OCI_REGION="$OCI_CLI_REGION"
-          export TF_VAR_db_secret_id="${{ steps.secrets_preflight.outputs.secret_id }}"
-
-          terraform destroy -input=false -auto-approve
-
-      - name: Gerar Sumário de Execução
-        id: execution-details
-        if: always()
-        run: |
-          {
-            echo "## Resumo de Infraestrutura — OCI (${{ inputs.action }})"
-            echo ""
-            echo "| Etapa | Status |"
-            echo "|---|---|"
-            echo "| Preflight & State Bucket | \`${{ steps.preflight.outcome == 'success' && steps.preflight.outcome || steps.preflight_pr.outcome }}\` |"
-            echo "| Preflight & OCI Vault Secrets | \`${{ steps.secrets_preflight.outcome == 'success' && steps.secrets_preflight.outcome || steps.secrets_preflight_pr.outcome }}\` |"
-            echo "| Terraform Init | \`${{ steps.init.outcome }}\` |"
-            echo "| Terraform Validate / Plan | \`${{ steps.plan.outcome }}\` |"
-            echo "| Terraform Apply | \`${{ steps.apply.outcome }}\` |"
-            echo "| Terraform Destroy | \`${{ steps.destroy.outcome }}\` |"
-            echo ""
-            if [[ -f /tmp/tf_apply_attempts.md ]]; then
-              cat /tmp/tf_apply_attempts.md
-              echo ""
-            fi
-            echo "- **Diretório:** \`${{ inputs.working_directory }}\`"
-            echo "- **Bucket State:** \`${{ steps.preflight.outputs.bucket || steps.preflight_pr.outputs.bucket }}\` (Namespace: \`${{ steps.preflight.outputs.namespace || steps.preflight_pr.outputs.namespace }}\`)"
-            echo "- **Vault Secret ID:** \`${{ steps.secrets_preflight.outputs.secret_id || steps.secrets_preflight_pr.outputs.secret_id }}\`"
-            echo "- **Arquivo State:** \`${{ inputs.state_key }}\`"
-            echo ""
-            if [[ -f /tmp/tf_outputs.md ]]; then
-              cat /tmp/tf_outputs.md
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Limpar chave privada temporária do runner
-        id: credentials-cleanup
-        if: always()
-        run: rm -f ~/.oci/oci_api_key.pem ~/.kube/config /tmp/tf_outputs.md /tmp/tf_apply.log /tmp/tf_apply_attempts.md
-
-      - name: Publicar status final do workflow Terraform
+      - name: Publicar resumo da etapa OCI
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-          CHECKOUT_STATUS: ${{ steps.checkout.outcome }}
-          CLI_STATUS: ${{ steps.cli.outcome }}
-          STATE_PREFLIGHT_STATUS: ${{ steps.preflight.outcome || steps.preflight_pr.outcome }}
-          VAULT_PREFLIGHT_STATUS: ${{ steps.secrets_preflight.outcome || steps.secrets_preflight_pr.outcome }}
-          TERRAFORM_SETUP_STATUS: ${{ steps.setup-terraform.outcome }}
-          INIT_STATUS: ${{ steps.init.outcome }}
-          PLAN_STATUS: ${{ steps.plan.outcome }}
-          APPLY_STATUS: ${{ steps.apply.outcome }}
-          HELM_SETUP_STATUS: ${{ steps.setup-helm.outcome }}
-          INGRESS_STATUS: ${{ steps.remove-ingress.outcome }}
+          HAS_RESOURCES: ${{ steps.init.outputs.has_resources }}
+          APPLY_DATA_STATUS: ${{ steps.apply-data.outcome }}
+          APPLY_K8S_STATUS: ${{ steps.apply-k8s.outcome }}
           DESTROY_STATUS: ${{ steps.destroy.outcome }}
-          DETAILS_STATUS: ${{ steps.execution-details.outcome }}
-          CLEANUP_STATUS: ${{ steps.credentials-cleanup.outcome }}
         run: |
           set -u
-          status_label() {
-            case "$1" in
-              success) printf 'sucesso' ;;
-              failure|cancelled) printf 'falha' ;;
-              skipped|'') printf 'ignorado' ;;
-              *) printf '%s' "$1" ;;
-            esac
-          }
-          status_detail() {
-            case "$1" in
-              success) printf 'Concluído sem erro.' ;;
-              failure|cancelled) printf 'Consulte os logs desta etapa para localizar a causa.' ;;
-              skipped|'') printf 'Não executada devido à ação selecionada ou falha anterior.' ;;
-              *) printf 'Consulte os logs desta etapa.' ;;
-            esac
-          }
           {
-            echo "## Status final do ciclo Terraform"
+            echo "### Resumo OCI Terraform — ${TARGET_ENV} (${TF_ACTION})"
             echo
-            echo "| Job/etapa | Status | Resultado / detalhes |"
-            echo "|---|---|---|"
-            printf '| Job terraform-lifecycle | %s | %s |\n' \
-              "$(status_label "${JOB_STATUS}")" "$(status_detail "${JOB_STATUS}")"
-            printf '| Checkout | %s | %s |\n' \
-              "$(status_label "${CHECKOUT_STATUS}")" "$(status_detail "${CHECKOUT_STATUS}")"
-            printf '| Instalar OCI CLI | %s | %s |\n' \
-              "$(status_label "${CLI_STATUS}")" "$(status_detail "${CLI_STATUS}")"
-            printf '| Preflight do backend | %s | %s |\n' \
-              "$(status_label "${STATE_PREFLIGHT_STATUS}")" "$(status_detail "${STATE_PREFLIGHT_STATUS}")"
-            printf '| Preflight de secrets | %s | %s |\n' \
-              "$(status_label "${VAULT_PREFLIGHT_STATUS}")" "$(status_detail "${VAULT_PREFLIGHT_STATUS}")"
-            printf '| Setup Terraform | %s | %s |\n' \
-              "$(status_label "${TERRAFORM_SETUP_STATUS}")" "$(status_detail "${TERRAFORM_SETUP_STATUS}")"
-            printf '| Init | %s | %s |\n' \
-              "$(status_label "${INIT_STATUS}")" "$(status_detail "${INIT_STATUS}")"
-            printf '| Validate/plan | %s | %s |\n' \
-              "$(status_label "${PLAN_STATUS}")" "$(status_detail "${PLAN_STATUS}")"
-            printf '| Apply | %s | %s |\n' \
-              "$(status_label "${APPLY_STATUS}")" "$(status_detail "${APPLY_STATUS}")"
-            printf '| Setup Helm | %s | %s |\n' \
-              "$(status_label "${HELM_SETUP_STATUS}")" "$(status_detail "${HELM_SETUP_STATUS}")"
-            printf '| Remoção prévia do Ingress | %s | %s |\n' \
-              "$(status_label "${INGRESS_STATUS}")" "$(status_detail "${INGRESS_STATUS}")"
-            printf '| Destroy | %s | %s |\n' \
-              "$(status_label "${DESTROY_STATUS}")" "$(status_detail "${DESTROY_STATUS}")"
-            printf '| Sumário detalhado | %s | %s |\n' \
-              "$(status_label "${DETAILS_STATUS}")" "$(status_detail "${DETAILS_STATUS}")"
-            printf '| Limpeza de credenciais | %s | %s |\n' \
-              "$(status_label "${CLEANUP_STATUS}")" "$(status_detail "${CLEANUP_STATUS}")"
+            echo "| Item | Valor / Status |"
+            echo "|---|---|"
+            printf '| Ambiente / Ação | `%s` / `%s` |\n' "${TARGET_ENV}" "${TF_ACTION}"
+            printf '| State remoto | `%s` (`%s`) |\n' "${TF_STATE_KEY}" "${TF_STATE_BUCKET}"
+            printf '| Status do job | `%s` |\n' "${JOB_STATUS}"
+            if [[ "${TF_ACTION}" == "destroy-finops" && "${TARGET_ENV}" == "oci-data" ]]; then
+              printf '| Destroy FinOps (`-target=module.postgres`) | `%s` (VCN, sub-redes, gateways, Security Lists e IAM policy preservados) |\n' "${DESTROY_STATUS:-ignorado}"
+            elif [[ "${TF_ACTION}" == "destroy-finops" || "${TF_ACTION}" == "destroy-all" ]]; then
+              printf '| Destroy | `%s` (state tinha recursos: `%s`) |\n' "${DESTROY_STATUS:-ignorado}" "${HAS_RESOURCES:-n/a}"
+            elif [[ "${TARGET_ENV}" == "oci-data" ]]; then
+              printf '| Apply (oci-data) | `%s` |\n' "${APPLY_DATA_STATUS:-ignorado}"
+            else
+              printf '| Apply (oci-k8s) | `%s` |\n' "${APPLY_K8S_STATUS:-ignorado}"
+            fi
             echo
-            echo "Em caso de falha, consulte os logs da etapa marcada como falha; não inclua credenciais ou valores secretos nos detalhes."
+            if [[ -f /tmp/tf_apply_attempts.md ]]; then
+              cat /tmp/tf_apply_attempts.md
+              echo
+            fi
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Limpar credenciais temporárias do runner
+        if: always()
+        run: rm -f -- "${HOME}/.oci/oci_api_key.pem" "${HOME}/.kube/config" /tmp/tf_apply.log /tmp/tf_apply_attempts.md

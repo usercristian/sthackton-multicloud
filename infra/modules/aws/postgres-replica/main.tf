@@ -61,7 +61,9 @@ resource "aws_instance" "pg_replica" {
 }
 
 resource "aws_ebs_volume" "pg_data" {
-  availability_zone = aws_instance.pg_replica.availability_zone
+  # Vincula a AZ à sub-rede (não à EC2) para que destroy-finops remova apenas
+  # a instância EC2 paga mantendo o volume EBS GP3 com os dados preservados.
+  availability_zone = aws_subnet.public[0].availability_zone
   size              = var.data_volume_size_gb
   type              = "gp3"
   iops              = var.data_volume_iops

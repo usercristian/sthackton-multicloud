@@ -122,30 +122,40 @@ jobs:
           } >> "${GITHUB_ENV}"
           unset OCI_CLI_KEY_CONTENT
 
-      - name: Inicializar Terraform e extrair outputs oficiais do OKE
+      - name: Inicializar Terraform e extrair outputs oficiais (oci-k8s e oci-data)
         id: terraform-outputs
-        working-directory: infra/environments/oci-prod
         run: |
           set -euo pipefail
           TENANCY_NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get \
             --query 'data' \
             --raw-output)
-          terraform init -input=false \
+
+          terraform -chdir=infra/environments/oci-k8s init -input=false \
             -backend-config="namespace=${TENANCY_NAMESPACE}" \
             -backend-config="bucket=solidarytech-tfstate-prod" \
-            -backend-config="key=oci-prod/terraform.tfstate" \
-            -backend-config="region=${OCI_CLI_REGION}"
-
-          if ! OUTPUTS=$(terraform output -json); then
-            echo "ERRO: Não foi possível ler outputs do Terraform State. Execute infra-multicloud-lifecycle.yml (action=apply) primeiro." >&2
+            -backend-config="key=oci-k8s/terraform.tfstate" \
+            -backend-config="region=${OCI_CLI_REGION}" >/dev/null
+          if ! K8S_OUTPUTS=$(terraform -chdir=infra/environments/oci-k8s output -json); then
+            echo "ERRO: Não foi possível ler outputs de oci-k8s/terraform.tfstate. Execute infra-multicloud-lifecycle.yml (action=apply) primeiro." >&2
             exit 1
           fi
-          OKE_CLUSTER_ID=$(jq -r '.oke_cluster_id.value // empty' <<<"${OUTPUTS}")
-          POSTGRES_PRIVATE_IP=$(jq -r '.postgres_private_ip.value // empty' <<<"${OUTPUTS}")
-          POSTGRES_ADMIN_USERNAME=$(jq -r '.postgres_admin_username.value // empty' <<<"${OUTPUTS}")
+
+          terraform -chdir=infra/environments/oci-data init -input=false \
+            -backend-config="namespace=${TENANCY_NAMESPACE}" \
+            -backend-config="bucket=solidarytech-tfstate-prod" \
+            -backend-config="key=oci-data/terraform.tfstate" \
+            -backend-config="region=${OCI_CLI_REGION}" >/dev/null
+          if ! DATA_OUTPUTS=$(terraform -chdir=infra/environments/oci-data output -json); then
+            echo "ERRO: Não foi possível ler outputs de oci-data/terraform.tfstate. Execute infra-multicloud-lifecycle.yml (action=apply) primeiro." >&2
+            exit 1
+          fi
+
+          OKE_CLUSTER_ID=$(jq -r '.oke_cluster_id.value // empty' <<<"${K8S_OUTPUTS}")
+          POSTGRES_PRIVATE_IP=$(jq -r '.postgres_private_ip.value // empty' <<<"${DATA_OUTPUTS}")
+          POSTGRES_ADMIN_USERNAME=$(jq -r '.postgres_admin_username.value // empty' <<<"${DATA_OUTPUTS}")
 
           if [[ -z "${OKE_CLUSTER_ID}" || -z "${POSTGRES_PRIVATE_IP}" || -z "${POSTGRES_ADMIN_USERNAME}" ]]; then
-            echo "ERRO: Outputs do OKE ou PostgreSQL ausentes no Terraform State OCI." >&2
+            echo "ERRO: Outputs do OKE (oci-k8s) ou PostgreSQL (oci-data) ausentes nos Terraform States OCI." >&2
             exit 1
           fi
 
