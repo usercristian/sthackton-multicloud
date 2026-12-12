@@ -25,6 +25,15 @@ jobs:
         id: checkout
         uses: actions/checkout@v4
 
+      - name: Preparar credenciais AWS
+        id: aws-credentials
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
       - name: Setup Python para OCI CLI
         id: setup-python
         uses: actions/setup-python@v5
@@ -364,10 +373,6 @@ jobs:
 
       - name: Sincronizar credenciais AWS e validar tabela DynamoDB
         id: aws-dynamodb
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
         run: |
           set -euo pipefail
           set +x
@@ -732,3 +737,7 @@ jobs:
             echo
             echo "Para falhas, consulte o log da etapa marcada como falha; senhas e chaves não são incluídas neste resumo."
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Remover arquivo temporário de credenciais AWS
+        if: always()
+        run: rm -f -- "${RUNNER_TEMP}/aws-credentials"

@@ -201,6 +201,21 @@ stateDiagram-v2
 | Hardening Pods | `allowPrivilegeEscalation: false` e `capabilities.drop: ["ALL"]` no `db-init` | `k8s/overlays/oci-prod/db-init-job.yaml` |
 | FinOps & Estado | Tags padronizadas (`Project=SolidaryTech`, `Environment=Production`, `CostCenter=NGO-Core`) e recursos persistentes fora do `terraform destroy` | `infra/environments/oci-prod/` |
 
+### Credenciais AWS Academy
+
+Para executar o preflight AWS ou sincronizar a tabela DynamoDB durante o bootstrap GitOps, crie o único GitHub Actions repository secret de autenticação AWS, chamado `AWS_CREDENTIALS`, e cole diretamente o bloco de credenciais do AWS Academy Learner Lab:
+
+```ini
+[default]
+aws_access_key_id=<AWS_ACCESS_KEY_ID>
+aws_secret_access_key=<AWS_SECRET_ACCESS_KEY>
+aws_session_token=<AWS_SESSION_TOKEN>
+```
+
+O parser aceita `[default]` ou, se ausente, a primeira seção do INI; exige `aws_access_key_id` e `aws_secret_access_key` e lê `aws_session_token` quando presente. O conteúdo é gravado em `${RUNNER_TEMP}/aws-credentials` com permissão `600`; o arquivo é removido por uma etapa `if: always()`. Os valores são mascarados antes de serem exportados para as etapas seguintes. `AWS_CREDENTIALS` é o único secret GitHub necessário para autenticação AWS; os secrets individuais não são usados. O INI nunca é escrito no `$GITHUB_STEP_SUMMARY` nem incluído no Secret Kubernetes: `solidarytech-aws-credentials` recebe somente as variáveis de ambiente necessárias ao serviço.
+
+As credenciais do Learner Lab são temporárias: atualize `AWS_CREDENTIALS` com o bloco recém-baixado após iniciar uma nova sessão e antes de executar o [`aws-academy-preflight.yml`](../.github/workflows/aws-academy-preflight.yml) ou o [`gitops-oke-bootstrap.yml`](../.github/workflows/gitops-oke-bootstrap.yml). Não cole credenciais em manifests, tickets, logs ou sumários.
+
 ## 7. Capacidade dos Worker Nodes, Premissas de Custo e Papel Warm Standby
 
 O Node Pool usa `VM.Standard.A1.Flex`, 2 OCPUs e 12 GB de RAM como perfil padrão Always Free (dentro do limite Always Free de até 2 OCPUs / 12 GB adotado pelo projeto na região `sa-saopaulo-1`), com imagem OKE `aarch64`. Esse shape está sujeito à disponibilidade de capacidade física da OCI, que pode retornar `Out of host capacity` ou `LimitExceeded` ao criar o pool, mesmo quando a configuração Terraform é válida.

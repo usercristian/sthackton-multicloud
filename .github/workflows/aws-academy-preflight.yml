@@ -41,6 +41,15 @@ jobs:
         id: checkout
         uses: actions/checkout@v4
 
+      - name: Preparar credenciais AWS
+        id: aws-credentials
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
       - name: Validar ferramentas no runner
         id: tools
         run: |
@@ -55,10 +64,6 @@ jobs:
 
       - name: Validar credenciais STS e sondar permissões de forma não destrutiva
         id: preflight
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
         run: |
           set -euo pipefail
           set +x
@@ -76,9 +81,9 @@ jobs:
             {
               echo "## Preflight AWS Academy"
               echo
-              echo "Falha de pré-requisito: os GitHub Secrets AWS_ACCESS_KEY_ID e AWS_SECRET_ACCESS_KEY devem estar configurados antes da execução."
+              echo "Falha de pré-requisito: configure o GitHub Secret AWS_CREDENTIALS com as credenciais INI válidas do Learner Lab."
             } >> "${GITHUB_STEP_SUMMARY}"
-            echo "ERRO: GitHub Secrets AWS_ACCESS_KEY_ID ou AWS_SECRET_ACCESS_KEY ausentes." >&2
+            echo "ERRO: Credenciais AWS ausentes; configure o GitHub Secret AWS_CREDENTIALS." >&2
             exit 1
           fi
 
@@ -315,3 +320,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
           echo "Preflight não destrutivo AWS Academy concluído com sucesso."
+
+      - name: Remover arquivo temporário de credenciais AWS
+        if: always()
+        run: rm -f -- "${RUNNER_TEMP}/aws-credentials"
