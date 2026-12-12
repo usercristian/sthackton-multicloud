@@ -1,0 +1,144 @@
+name: Infraestrutura Multicloud (OCI e AWS)
+
+on:
+  pull_request:
+    branches: ["master"]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra-multicloud-lifecycle.yml"
+      - ".github/workflows/_reusable-terraform-*.yml"
+      - ".github/scripts/**"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Operação multicloud (apply ou destroy)"
+        required: true
+        default: "apply"
+        type: choice
+        options:
+          - apply
+          - destroy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multicloud-infra-lifecycle
+  cancel-in-progress: false
+
+jobs:
+  # =========================================================================
+  # APPLY / PLAN: OCI (oci-prod) e AWS Dados (aws-data + preflight) em paralelo;
+  # em seguida, AWS EKS (aws-eks) após aws-data.
+  # =========================================================================
+  oci-prod-apply:
+    name: OCI Prod (plan/apply)
+    if: github.event_name == 'pull_request' || inputs.action == 'apply'
+    uses: ./.github/workflows/_reusable-terraform-oci.yml
+    with:
+      action: ${{ github.event_name == 'pull_request' && 'plan' || 'apply' }}
+      allow_paid_fallback: true
+      working_directory: "infra/environments/oci-prod"
+      oci_region: "sa-saopaulo-1"
+      state_bucket: "solidarytech-tfstate-prod"
+      state_key: "oci-prod/terraform.tfstate"
+    secrets: inherit
+
+  aws-data-apply:
+    name: AWS Data + Preflight (plan/apply)
+    if: github.event_name == 'pull_request' || inputs.action == 'apply'
+    uses: ./.github/workflows/_reusable-terraform-aws.yml
+    with:
+      target: aws-data
+      action: ${{ github.event_name == 'pull_request' && 'plan' || 'apply' }}
+      run_preflight: true
+    secrets: inherit
+
+  aws-eks-apply:
+    name: AWS EKS (apply)
+    needs: [aws-data-apply]
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
+    uses: ./.github/workflows/_reusable-terraform-aws.yml
+    with:
+      target: aws-eks
+      action: apply
+      run_preflight: false
+    secrets: inherit
+
+  # =========================================================================
+  # DESTROY: primeiro AWS EKS; após sua remoção, AWS Data e OCI Prod em paralelo.
+  # =========================================================================
+  aws-eks-destroy:
+    name: AWS EKS (destroy)
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
+    uses: ./.github/workflows/_reusable-terraform-aws.yml
+    with:
+      target: aws-eks
+      action: destroy
+      run_preflight: false
+    secrets: inherit
+
+  aws-data-destroy:
+    name: AWS Data (destroy)
+    needs: [aws-eks-destroy]
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
+    uses: ./.github/workflows/_reusable-terraform-aws.yml
+    with:
+      target: aws-data
+      action: destroy
+      run_preflight: false
+    secrets: inherit
+
+  oci-prod-destroy:
+    name: OCI Prod (destroy)
+    needs: [aws-eks-destroy]
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'destroy'
+    uses: ./.github/workflows/_reusable-terraform-oci.yml
+    with:
+      action: destroy
+      working_directory: "infra/environments/oci-prod"
+      oci_region: "sa-saopaulo-1"
+      state_bucket: "solidarytech-tfstate-prod"
+      state_key: "oci-prod/terraform.tfstate"
+    secrets: inherit
+
+  execution-summary:
+    name: Resumo consolidado multicloud
+    if: always()
+    needs:
+      - oci-prod-apply
+      - aws-data-apply
+      - aws-eks-apply
+      - aws-eks-destroy
+      - aws-data-destroy
+      - oci-prod-destroy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar resumo da orquestração multicloud
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION: ${{ inputs.action || 'plan' }}
+          OCI_APPLY: ${{ needs['oci-prod-apply'].result }}
+          AWS_DATA_APPLY: ${{ needs['aws-data-apply'].result }}
+          AWS_EKS_APPLY: ${{ needs['aws-eks-apply'].result }}
+          AWS_EKS_DESTROY: ${{ needs['aws-eks-destroy'].result }}
+          AWS_DATA_DESTROY: ${{ needs['aws-data-destroy'].result }}
+          OCI_DESTROY: ${{ needs['oci-prod-destroy'].result }}
+        run: |
+          set -u
+          {
+            echo "## Resumo Multicloud — Infraestrutura (${ACTION})"
+            echo
+            echo "| Estágio / Ambiente | Resultado |"
+            echo "|---|---|"
+            printf '| Evento / Ação | `%s` / `%s` |\n' "${EVENT_NAME}" "${ACTION}"
+            printf '| OCI Prod (plan/apply) | `%s` |\n' "${OCI_APPLY:-ignorado}"
+            printf '| AWS Data + Preflight (plan/apply) | `%s` |\n' "${AWS_DATA_APPLY:-ignorado}"
+            printf '| AWS EKS (apply) | `%s` |\n' "${AWS_EKS_APPLY:-ignorado}"
+            printf '| AWS EKS (destroy) | `%s` |\n' "${AWS_EKS_DESTROY:-ignorado}"
+            printf '| AWS Data (destroy) | `%s` |\n' "${AWS_DATA_DESTROY:-ignorado}"
+            printf '| OCI Prod (destroy) | `%s` |\n' "${OCI_DESTROY:-ignorado}"
+            echo
+            echo "Ordem de execução garantida: em apply, oci-prod e aws-data rodam em paralelo seguidos de aws-eks; em destroy, aws-eks é removido antes de aws-data e oci-prod em paralelo."
+          } >> "${GITHUB_STEP_SUMMARY}"

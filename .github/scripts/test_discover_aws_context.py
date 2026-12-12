@@ -251,6 +251,144 @@ class DiscoverAwsContextTests(unittest.TestCase):
         self.assertIn("dois papéis IAM distintos", str(ctx.exception))
         self.assertIn("LabRole", str(ctx.exception))
 
+    def test_aws_eks_prioritizes_lab_eks_cluster_and_node_roles_over_emr_and_lab_role(self):
+        def fake_runner(cmd, *, allow_failure=False):
+            if cmd[:3] == ["aws", "sts", "get-caller-identity"]:
+                return self._sts_response()
+            if cmd[:3] == ["aws", "iam", "get-role"]:
+                return {"Role": {"Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/LabRole"}}
+            if cmd[:3] == ["aws", "ec2", "describe-vpcs"]:
+                return {"Vpcs": [{"VpcId": "vpc-0abc123456789def0", "Tags": []}]}
+            if cmd[:3] == ["aws", "ec2", "describe-subnets"]:
+                return {
+                    "Subnets": [
+                        {"SubnetId": "subnet-0111", "AvailabilityZone": "us-east-1a", "Tags": [{"Key": "Tier", "Value": "public"}]},
+                        {"SubnetId": "subnet-0222", "AvailabilityZone": "us-east-1b", "Tags": [{"Key": "Tier", "Value": "public"}]},
+                    ]
+                }
+            if cmd[:3] == ["aws", "iam", "list-roles"]:
+                return {
+                    "Roles": [
+                        {
+                            "RoleName": "EMR_EC2_DefaultRole",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/EMR_EC2_DefaultRole",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}}]
+                            },
+                        },
+                        {
+                            "RoleName": "LabRole",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/LabRole",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [
+                                    {"Effect": "Allow", "Principal": {"Service": ["eks.amazonaws.com", "ec2.amazonaws.com"]}}
+                                ]
+                            },
+                        },
+                        {
+                            "RoleName": "voclabs-LabEksClusterRole-ABC123",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/voclabs-LabEksClusterRole-ABC123",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [{"Effect": "Allow", "Principal": {"Service": "eks.amazonaws.com"}}]
+                            },
+                        },
+                        {
+                            "RoleName": "voclabs-LabEksNodeRole-XYZ789",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/voclabs-LabEksNodeRole-XYZ789",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}}]
+                            },
+                        },
+                    ]
+                }
+            raise AssertionError(f"Comando inesperado: {cmd}")
+
+        env_vars, outputs, logs = discover.run_discovery(
+            mode="aws-eks",
+            region="us-east-1",
+            runner=fake_runner,
+        )
+
+        self.assertEqual(
+            env_vars["TF_VAR_cluster_role_arn"],
+            f"arn:aws:iam::{self.ACCOUNT_ID}:role/voclabs-LabEksClusterRole-ABC123",
+        )
+        self.assertEqual(
+            env_vars["TF_VAR_node_role_arn"],
+            f"arn:aws:iam::{self.ACCOUNT_ID}:role/voclabs-LabEksNodeRole-XYZ789",
+        )
+        self.assertEqual(outputs["cluster_role_name"], "voclabs-LabEksClusterRole-ABC123")
+        self.assertEqual(outputs["node_role_name"], "voclabs-LabEksNodeRole-XYZ789")
+        self.assertTrue(all(self.ACCOUNT_ID not in line for line in logs))
+
+    def test_aws_eks_prefers_lab_role_over_emr_ec2_default_role_when_no_eks_node_role(self):
+        def fake_runner(cmd, *, allow_failure=False):
+            if cmd[:3] == ["aws", "sts", "get-caller-identity"]:
+                return self._sts_response()
+            if cmd[:3] == ["aws", "iam", "get-role"]:
+                return {"Role": {"Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/LabRole"}}
+            if cmd[:3] == ["aws", "ec2", "describe-vpcs"]:
+                return {"Vpcs": [{"VpcId": "vpc-0abc123456789def0", "Tags": []}]}
+            if cmd[:3] == ["aws", "ec2", "describe-subnets"]:
+                return {
+                    "Subnets": [
+                        {"SubnetId": "subnet-0111", "AvailabilityZone": "us-east-1a", "Tags": [{"Key": "Tier", "Value": "public"}]},
+                        {"SubnetId": "subnet-0222", "AvailabilityZone": "us-east-1b", "Tags": [{"Key": "Tier", "Value": "public"}]},
+                    ]
+                }
+            if cmd[:3] == ["aws", "iam", "list-roles"]:
+                return {
+                    "Roles": [
+                        {
+                            "RoleName": "EMR_EC2_DefaultRole",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/EMR_EC2_DefaultRole",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}}]
+                            },
+                        },
+                        {
+                            "RoleName": "LabRole",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/LabRole",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [
+                                    {"Effect": "Allow", "Principal": {"Service": ["eks.amazonaws.com", "ec2.amazonaws.com"]}}
+                                ]
+                            },
+                        },
+                        {
+                            "RoleName": "voclabs-LabEksClusterRole-ABC123",
+                            "Arn": f"arn:aws:iam::{self.ACCOUNT_ID}:role/voclabs-LabEksClusterRole-ABC123",
+                            "Path": "/",
+                            "AssumeRolePolicyDocument": {
+                                "Statement": [{"Effect": "Allow", "Principal": {"Service": "eks.amazonaws.com"}}]
+                            },
+                        },
+                    ]
+                }
+            raise AssertionError(f"Comando inesperado: {cmd}")
+
+        env_vars, outputs, _ = discover.run_discovery(
+            mode="aws-eks",
+            region="us-east-1",
+            runner=fake_runner,
+        )
+
+        self.assertEqual(
+            env_vars["TF_VAR_cluster_role_arn"],
+            f"arn:aws:iam::{self.ACCOUNT_ID}:role/voclabs-LabEksClusterRole-ABC123",
+        )
+        self.assertEqual(
+            env_vars["TF_VAR_node_role_arn"],
+            f"arn:aws:iam::{self.ACCOUNT_ID}:role/LabRole",
+        )
+        self.assertEqual(outputs["node_role_name"], "LabRole")
+
     def test_eks_bootstrap_discovers_cluster_and_postgres_replica(self):
         def fake_runner(cmd, *, allow_failure=False):
             if cmd[:3] == ["aws", "sts", "get-caller-identity"]:

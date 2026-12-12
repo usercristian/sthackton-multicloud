@@ -1,0 +1,467 @@
+name: Reusable AWS Terraform Lifecycle
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "Alvo Terraform AWS (aws-data ou aws-eks)"
+        required: true
+        type: string
+      action:
+        description: "Operação Terraform (plan, apply ou destroy)"
+        required: true
+        type: string
+      run_preflight:
+        description: "Executar sondagem não destrutiva de permissões AWS Academy antes do Terraform"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      AWS_CREDENTIALS:
+        required: true
+      OCI_TENANCY_OCID:
+        required: false
+      OCI_USER_OCID:
+        required: false
+      OCI_FINGERPRINT:
+        required: false
+      OCI_PRIVATE_KEY:
+        required: false
+      OCI_COMPARTMENT_OCID:
+        required: false
+
+jobs:
+  terraform-aws:
+    name: "AWS Infra (${{ inputs.target }} / ${{ inputs.action }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      OCI_CLI_REGION: sa-saopaulo-1
+      LAB_ROLE_NAME: LabRole
+      LAB_INSTANCE_PROFILE_NAME: LabInstanceProfile
+      TARGET_ENV: ${{ inputs.target }}
+      TF_ACTION: ${{ inputs.action }}
+      TF_WORKING_DIR: infra/environments/${{ inputs.target }}
+      TF_STATE_KEY: ${{ inputs.target }}/terraform.tfstate
+    steps:
+      - name: Checkout do código
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Preparar credenciais AWS unificadas
+        id: aws-credentials
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
+      - name: Preflight não destrutivo AWS Academy (STS, IAM roles e dry-run)
+        id: aws-preflight
+        if: inputs.run_preflight
+        run: |
+          set -euo pipefail
+          set +x
+
+          CALLER_JSON=$(aws sts get-caller-identity --output json)
+          CALLER_ACCOUNT=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
+          CALLER_ARN=$(jq -r '.Arn // empty' <<<"${CALLER_JSON}")
+          MASKED_ACCOUNT="****${CALLER_ACCOUNT: -4}"
+          MASKED_ARN="${CALLER_ARN//${CALLER_ACCOUNT}/${MASKED_ACCOUNT}}"
+
+          LAB_ROLE_STATUS="leitura IAM negada ou ausente"
+          if aws iam get-role --role-name "${LAB_ROLE_NAME}" >/dev/null 2>&1; then
+            LAB_ROLE_STATUS="disponível (${LAB_ROLE_NAME})"
+          fi
+          INSTANCE_PROFILE_STATUS="leitura IAM negada ou ausente"
+          if aws iam get-instance-profile --instance-profile-name "${LAB_INSTANCE_PROFILE_NAME}" >/dev/null 2>&1; then
+            INSTANCE_PROFILE_STATUS="disponível (${LAB_INSTANCE_PROFILE_NAME})"
+          fi
+          EKS_SLR_STATUS="ausente ou leitura IAM bloqueada"
+          if aws iam get-role --role-name "AWSServiceRoleForAmazonEKS" >/dev/null 2>&1; then
+            EKS_SLR_STATUS="já existe (AWSServiceRoleForAmazonEKS)"
+          fi
+
+          ROLES_JSON_FILE="${RUNNER_TEMP}/aws-preflight-roles.json"
+          IAM_DISCOVERY_MODE="get-role"
+          if LIST_ROLES_OUT=$(aws iam list-roles --max-items 100 --output json 2>/dev/null); then
+            IAM_DISCOVERY_MODE="list-roles"
+            printf '%s\n' "${LIST_ROLES_OUT}" > "${ROLES_JSON_FILE}"
+          else
+            printf '{"Roles":[]}\n' > "${ROLES_JSON_FILE}"
+            for role_candidate in LabEksClusterRole LabEksNodeRole "${LAB_ROLE_NAME}" eksClusterRole AmazonEKSClusterRole AmazonEKSNodeRole eksNodeRole AWSServiceRoleForAmazonEKS; do
+              if ROLE_OUT=$(aws iam get-role --role-name "${role_candidate}" --output json 2>/dev/null); then
+                jq --argjson role "$(jq '.Role' <<<"${ROLE_OUT}")" '.Roles += [$role]' \
+                  "${ROLES_JSON_FILE}" > "${ROLES_JSON_FILE}.tmp"
+                mv "${ROLES_JSON_FILE}.tmp" "${ROLES_JSON_FILE}"
+              fi
+            done
+          fi
+
+          ROLE_SUMMARY=$(CALLER_ACCOUNT="${CALLER_ACCOUNT}" MASKED_ACCOUNT="${MASKED_ACCOUNT}" \
+            python3 - "${ROLES_JSON_FILE}" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          roles = data.get("Roles") or []
+          account = os.environ.get("CALLER_ACCOUNT", "")
+          masked = os.environ.get("MASKED_ACCOUNT", "****")
+
+          def services_of(doc):
+              if isinstance(doc, str):
+                  try:
+                      doc = json.loads(unquote(doc))
+                  except Exception:
+                      return []
+              if not isinstance(doc, dict):
+                  return []
+              stmts = doc.get("Statement", [])
+              if isinstance(stmts, dict):
+                  stmts = [stmts]
+              found = set()
+              for stmt in stmts:
+                  if isinstance(stmt, dict) and stmt.get("Effect") == "Allow":
+                      svc = (stmt.get("Principal") or {}).get("Service")
+                      if isinstance(svc, str):
+                          found.add(svc)
+                      elif isinstance(svc, list):
+                          found.update(str(s) for s in svc)
+              return sorted(found)
+
+          eks_roles, ec2_roles = [], []
+          for role in roles:
+              name = role.get("RoleName", "")
+              path = role.get("Path", "")
+              if path.startswith("/aws-service-role/") or name.startswith("AWSServiceRoleFor"):
+                  continue
+              svcs = services_of(role.get("AssumeRolePolicyDocument"))
+              if "eks.amazonaws.com" in svcs:
+                  eks_roles.append(name)
+              if "ec2.amazonaws.com" in svcs:
+                  ec2_roles.append(name)
+
+          distinct = any(c != n for c in eks_roles for n in ec2_roles)
+          print(json.dumps({
+              "distinct_pair": distinct,
+              "eks_roles": eks_roles,
+              "ec2_roles": ec2_roles,
+              "masked_account": masked,
+          }))
+          PY
+          )
+          rm -f -- "${ROLES_JSON_FILE}" "${ROLES_JSON_FILE}.tmp"
+
+          classify_dry_run() {
+            if grep -q "DryRunOperation" <<<"$1"; then
+              printf 'permitido (DryRunOperation)'
+            elif grep -qE "UnauthorizedOperation|AccessDenied" <<<"$1"; then
+              printf 'negado'
+            else
+              printf 'indeterminado'
+            fi
+          }
+
+          set +e
+          VPC_DRY=$(aws ec2 create-vpc --region "${AWS_REGION}" --cidr-block 10.250.0.0/16 --dry-run 2>&1)
+          EKS_LIST=$(aws eks list-clusters --region "${AWS_REGION}" --output json 2>&1)
+          EKS_RC=$?
+          DDB_LIST=$(aws dynamodb list-tables --region "${AWS_REGION}" --max-items 5 --output json 2>&1)
+          DDB_RC=$?
+          set -e
+
+          VPC_STATUS=$(classify_dry_run "${VPC_DRY}")
+          EKS_STATUS=$([[ "${EKS_RC}" -eq 0 ]] && printf 'permitido' || printf 'negado/indisponível')
+          DDB_STATUS=$([[ "${DDB_RC}" -eq 0 ]] && printf 'permitido' || printf 'negado/indisponível')
+          DISTINCT_PAIR=$(jq -r '.distinct_pair' <<<"${ROLE_SUMMARY}")
+          EKS_ROLE_NAMES=$(jq -r '.eks_roles | join(", ") | if . == "" then "nenhuma" else . end' <<<"${ROLE_SUMMARY}")
+          EC2_ROLE_NAMES=$(jq -r '.ec2_roles | join(", ") | if . == "" then "nenhuma" else . end' <<<"${ROLE_SUMMARY}")
+
+          {
+            echo "### Preflight AWS Academy (embutido em aws-data)"
+            echo
+            echo "| Verificação | Resultado |"
+            echo "|---|---|"
+            printf '| Identidade STS | `%s` (`%s`) |\n' "${MASKED_ARN}" "${AWS_REGION}"
+            printf '| LabRole / LabInstanceProfile | %s / %s |\n' "${LAB_ROLE_STATUS}" "${INSTANCE_PROFILE_STATUS}"
+            printf '| EKS Service-Linked Role | %s |\n' "${EKS_SLR_STATUS}"
+            printf '| Par de roles IAM distintas EKS/EC2 | `%s` (EKS: `%s`; EC2: `%s`; modo `%s`) |\n' \
+              "${DISTINCT_PAIR}" "${EKS_ROLE_NAMES}" "${EC2_ROLE_NAMES}" "${IAM_DISCOVERY_MODE}"
+            printf '| Sondagens não destrutivas | VPC dry-run: %s; EKS list: %s; DynamoDB list: %s |\n' \
+              "${VPC_STATUS}" "${EKS_STATUS}" "${DDB_STATUS}"
+            echo
+          } >> "${GITHUB_STEP_SUMMARY}"
+          unset CALLER_JSON CALLER_ACCOUNT CALLER_ARN
+
+      - name: Preparar OCI CLI opcional para autodescoberta do NAT Gateway
+        id: oci-optional-auth
+        if: inputs.target == 'aws-data' && inputs.action != 'destroy'
+        env:
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "${OCI_CLI_TENANCY:-}" || -z "${OCI_CLI_USER:-}" || \
+                -z "${OCI_CLI_FINGERPRINT:-}" || -z "${OCI_CLI_KEY_CONTENT:-}" || \
+                -z "${OCI_CLI_COMPARTMENT:-}" ]]; then
+            echo "Secrets OCI ausentes; oci_authorized_cidrs usará fallback seguro 10.0.0.0/16."
+            exit 0
+          fi
+
+          python3 -m pip install --quiet --disable-pip-version-check oci-cli
+          OCI_DIR="${RUNNER_TEMP}/solidarytech-oci"
+          OCI_KEY_FILE="${OCI_DIR}/oci_api_key.pem"
+          OCI_CONFIG_FILE="${OCI_DIR}/config"
+          mkdir -m 700 -p "${OCI_DIR}"
+          umask 077
+          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" \
+            "${OCI_CLI_FINGERPRINT}" \
+            "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" \
+            "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          {
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_COMPARTMENT=${OCI_CLI_COMPARTMENT}"
+          } >> "${GITHUB_ENV}"
+          unset OCI_CLI_KEY_CONTENT
+
+      - name: Preparar bucket S3 determinístico de state remoto
+        id: state-preflight
+        run: |
+          set -euo pipefail
+          set +x
+
+          CALLER_JSON=$(aws sts get-caller-identity --output json)
+          ACCOUNT_ID=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
+          if [[ -z "${ACCOUNT_ID}" ]]; then
+            echo "ERRO: Não foi possível identificar a conta AWS via STS." >&2
+            exit 1
+          fi
+          ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
+          BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
+          MASKED_ACCOUNT="****${ACCOUNT_ID: -4}"
+          unset ACCOUNT_ID CALLER_JSON
+
+          if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
+            if [[ "${TF_ACTION}" == "destroy" ]]; then
+              echo "Bucket de state '${BUCKET_NAME}' inexistente durante destroy; nenhum recurso remoto a remover."
+              {
+                echo "state_bucket=${BUCKET_NAME}"
+                echo "state_exists=false"
+                echo "masked_account=${MASKED_ACCOUNT}"
+              } >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Bucket de state '${BUCKET_NAME}' não encontrado; criando privado e versionado..."
+            if [[ "${AWS_REGION}" == "us-east-1" ]]; then
+              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" >/dev/null
+            else
+              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" \
+                --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null
+            fi
+            aws s3api put-public-access-block \
+              --bucket "${BUCKET_NAME}" \
+              --public-access-block-configuration \
+                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            aws s3api put-bucket-versioning \
+              --bucket "${BUCKET_NAME}" \
+              --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption \
+              --bucket "${BUCKET_NAME}" \
+              --server-side-encryption-configuration \
+                '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+            aws s3api put-bucket-tagging \
+              --bucket "${BUCKET_NAME}" \
+              --tagging 'TagSet=[{Key=Project,Value=SolidaryTech},{Key=Environment,Value=Production},{Key=CostCenter,Value=NGO-Core},{Key=ManagedBy,Value=CI-Preflight}]'
+          fi
+
+          {
+            echo "state_bucket=${BUCKET_NAME}"
+            echo "state_exists=true"
+            echo "masked_account=${MASKED_ACCOUNT}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Terraform
+        id: setup-terraform
+        if: steps.state-preflight.outputs.state_exists == 'true'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Terraform Init e verificar state para destroy
+        id: init
+        if: steps.state-preflight.outputs.state_exists == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="bucket=${{ steps.state-preflight.outputs.state_bucket }}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true"
+
+          HAS_RESOURCES="true"
+          if [[ "${TF_ACTION}" == "destroy" ]]; then
+            if [[ -z "$(terraform state list 2>/dev/null || true)" ]]; then
+              HAS_RESOURCES="false"
+              echo "State '${TF_STATE_KEY}' já está vazio; destroy será ignorado com sucesso."
+            fi
+          fi
+          echo "has_resources=${HAS_RESOURCES}" >> "${GITHUB_OUTPUT}"
+
+      - name: Autodescoberta de contexto AWS e OCI
+        id: discover
+        if: steps.state-preflight.outputs.state_exists == 'true' && (inputs.action != 'destroy' || steps.init.outputs.has_resources == 'true')
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/discover-aws-context.py \
+            --mode "${TARGET_ENV}" \
+            --region "${AWS_REGION}"
+
+      - name: Terraform Validate
+        id: validate
+        if: steps.state-preflight.outputs.state_exists == 'true' && (inputs.action != 'destroy' || steps.init.outputs.has_resources == 'true')
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      - name: Setup Helm para remoção preventiva do Load Balancer do Traefik
+        id: setup-helm
+        if: inputs.target == 'aws-eks' && inputs.action == 'destroy' && steps.init.outputs.has_resources == 'true'
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Remover release Traefik antes do destroy do aws-eks
+        id: cleanup-eks-lb
+        if: inputs.target == 'aws-eks' && inputs.action == 'destroy' && steps.init.outputs.has_resources == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          set +x
+          CLUSTER_NAME=$(terraform output -raw cluster_name 2>/dev/null || true)
+          if [[ -n "${CLUSTER_NAME}" ]] && aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" >/dev/null 2>&1; then
+            mkdir -p "${HOME}/.kube"
+            chmod 700 "${HOME}/.kube"
+            aws eks update-kubeconfig \
+              --region "${AWS_REGION}" \
+              --name "${CLUSTER_NAME}" \
+              --kubeconfig "${HOME}/.kube/config" >/dev/null
+            chmod 600 "${HOME}/.kube/config"
+            helm uninstall traefik \
+              --namespace traefik \
+              --ignore-not-found \
+              --wait \
+              --timeout 10m || echo "Aviso: falha ao remover release Traefik via Helm; prosseguindo com destroy."
+          fi
+
+      - name: Terraform Plan
+        id: plan
+        if: inputs.action == 'plan' && steps.state-preflight.outputs.state_exists == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Terraform Apply
+        id: apply
+        if: inputs.action == 'apply' && steps.state-preflight.outputs.state_exists == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform apply -input=false -auto-approve
+          terraform output -json > "${RUNNER_TEMP}/aws-tf-outputs.json"
+
+      - name: Terraform Destroy
+        id: destroy
+        if: inputs.action == 'destroy' && steps.state-preflight.outputs.state_exists == 'true' && steps.init.outputs.has_resources == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform destroy -input=false -auto-approve
+
+      - name: Publicar resumo consolidado em GITHUB_STEP_SUMMARY
+        id: summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          STATE_BUCKET: ${{ steps.state-preflight.outputs.state_bucket }}
+          MASKED_ACCOUNT: ${{ steps.state-preflight.outputs.masked_account }}
+          DISCOVER_STATUS: ${{ steps.discover.outcome }}
+          DISCOVERED_VPC: ${{ steps.discover.outputs.vpc_id }}
+          DISCOVERED_CLUSTER_ROLE: ${{ steps.discover.outputs.cluster_role_name }}
+          DISCOVERED_NODE_ROLE: ${{ steps.discover.outputs.node_role_name }}
+          OCI_CIDRS: ${{ steps.discover.outputs.oci_authorized_cidrs }}
+          OCI_CIDRS_SOURCE: ${{ steps.discover.outputs.oci_authorized_cidrs_source }}
+          PLAN_STATUS: ${{ steps.plan.outcome }}
+          APPLY_STATUS: ${{ steps.apply.outcome }}
+          DESTROY_STATUS: ${{ steps.destroy.outcome }}
+          HAS_RESOURCES: ${{ steps.init.outputs.has_resources }}
+        run: |
+          set -u
+          set +x
+          {
+            echo "### Resumo AWS Terraform — ${TARGET_ENV} (${TF_ACTION})"
+            echo
+            echo "| Item | Valor / Status |"
+            echo "|---|---|"
+            printf '| Alvo / Ação | `%s` / `%s` |\n' "${TARGET_ENV}" "${TF_ACTION}"
+            printf '| State S3 isolado | `s3://%s/%s` |\n' "${STATE_BUCKET:-n/a}" "${TF_STATE_KEY}"
+            printf '| Região / Conta | `%s` / `%s` |\n' "${AWS_REGION}" "${MASKED_ACCOUNT:-n/a}"
+            printf '| Status do job | `%s` |\n' "${JOB_STATUS}"
+            printf '| Autodescoberta | `%s` |\n' "${DISCOVER_STATUS:-ignorado}"
+            if [[ "${TARGET_ENV}" == "aws-data" && -n "${OCI_CIDRS:-}" ]]; then
+              printf '| CIDRs OCI resolvidos | `%s` (%s) |\n' "${OCI_CIDRS}" "${OCI_CIDRS_SOURCE:-n/a}"
+            fi
+            if [[ "${TARGET_ENV}" == "aws-eks" && -n "${DISCOVERED_VPC:-}" ]]; then
+              printf '| VPC / Roles IAM | `%s` (cluster=`%s`; node=`%s`) |\n' \
+                "${DISCOVERED_VPC}" "${DISCOVERED_CLUSTER_ROLE:-n/a}" "${DISCOVERED_NODE_ROLE:-n/a}"
+            fi
+            if [[ "${TF_ACTION}" == "destroy" && "${HAS_RESOURCES:-}" == "false" ]]; then
+              echo '| Destroy | ignorado (state já estava vazio) |'
+            else
+              printf '| Plan / Apply / Destroy | `%s` / `%s` / `%s` |\n' \
+                "${PLAN_STATUS:-ignorado}" "${APPLY_STATUS:-ignorado}" "${DESTROY_STATUS:-ignorado}"
+            fi
+            echo
+            if [[ -f "${RUNNER_TEMP}/aws-tf-outputs.json" ]]; then
+              echo '```json'
+              python3 - "${RUNNER_TEMP}/aws-tf-outputs.json" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          raw = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          sanitized = {}
+          for key, meta in raw.items():
+              if meta.get("sensitive"):
+                  sanitized[key] = "<sensitive-omitted>"
+                  continue
+              serialized = json.dumps(meta.get("value"))
+              serialized = re.sub(r"arn:aws:(iam|eks|dynamodb):([^:]*):[0-9]{8}([0-9]{4}):", r"arn:aws:\1:\2:****\3:", serialized)
+              sanitized[key] = json.loads(serialized)
+          print(json.dumps(sanitized, indent=2))
+          PY
+              echo '```'
+              echo
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Limpar credenciais temporárias do runner
+        if: always()
+        run: |
+          rm -f -- \
+            "${RUNNER_TEMP}/aws-credentials" \
+            "${RUNNER_TEMP}/aws-tf-outputs.json" \
+            "${RUNNER_TEMP}/solidarytech-oci/config" \
+            "${RUNNER_TEMP}/solidarytech-oci/oci_api_key.pem" \
+            "${HOME}/.kube/config"

@@ -1,6 +1,6 @@
 # SOLIDARYTECH — ENGINEERING GOVERNANCE & AI DEVELOPMENT GUIDELINES
 
-Version: 1.2
+Version: 1.3
 Document Type: Repository-wide AI Instructions
 Governance Level: Strict
 Primary Objective: Educational Software Engineering
@@ -126,13 +126,24 @@ Implementation must follow this incremental order:
 
 ### 5.1 Cloud and IaC principles
 - Isolate Terraform modules and state backends by cloud provider (`infra/modules/oci` and `infra/modules/aws`).
-- Enforce FinOps tags across all cloud resources (`Project = "Solidary Tech"`, `Environment = "Production"`, `CostCenter = "NGO-Core"`).
+- Enforce FinOps tags across all cloud resources (`Project = "SolidaryTech"`, `Environment = "Production"`, `CostCenter = "NGO-Core"`).
 - Never execute destructive infrastructure operations (`terraform apply`, `terraform destroy`) automatically without explicit human trigger/approval.
 - Never expose credentials, tokens, private keys, or sensitive configuration in source code or documentation.
 - Protect commercial trials: before Step 4 of ACP-002, do not enable paid external exporters or require commercial API keys. Keep the OTel pipeline functional with local open-source backends until controlled activation through OCI Vault.
 - Use the native OCI Terraform backend (`backend "oci"`, Terraform `>= 1.12.0`) for primary infrastructure state, backed by a deterministic, private, versioned Object Storage bucket (`solidarytech-tfstate-prod`) validated prior to `terraform init` via `infra/scripts/oci-state-preflight.sh`.
 - Serialize infrastructure lifecycle executions via GitHub Actions `concurrency` groups (`cancel-in-progress: false`) to prevent concurrent state corruption.
 - Generate structured Markdown execution summaries (`$GITHUB_STEP_SUMMARY`) in infrastructure and delivery workflows, reporting step outcomes, failure points, and provisioned outputs.
+
+### 5.2 GitHub Actions Workflow Architecture and Governance
+- Do not create isolated manual workflows per individual cloud provider or resource; consolidate operational entrypoints by lifecycle domain.
+- All internal reusable workflows (`on: workflow_call`) MUST use the `_reusable-*.yml` filename prefix to separate orchestration entrypoints from reusable modules.
+- Orchestrate multicloud operations using multi-stage execution with parallelism (`needs` combined with parallel jobs for independent OCI and AWS stages) to minimize total pipeline execution time while respecting dependency order (e.g., `aws-data` before `aws-eks` on `apply`, and `aws-eks` before `aws-data` and `oci-prod` on `destroy`).
+- Minimize `workflow_dispatch` inputs: prefer direct dispatch with zero inputs whenever possible, or at most a single `choice` selector (such as `action`: `apply`/`destroy`, or `operation`: single choice), avoiding free-text fields and redundant manual confirmation inputs.
+- Maintain a lean top-level entrypoint catalog in `.github/workflows/`:
+  - `ci-apps.yml` (automatic push/PR and direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-ci-devsecops.yml` in parallel per microservice).
+  - `infra-multicloud-lifecycle.yml` (single `choice` input `action`: `apply`/`destroy`, orchestrating `_reusable-terraform-oci.yml` and `_reusable-terraform-aws.yml` in parallel stages).
+  - `gitops-multicloud-bootstrap.yml` (direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-k8s-bootstrap.yml` in parallel for OKE and EKS).
+  - `dr-failover-and-chaos.yml` (single `choice` input `operation`: `smoke-apm`/`chaos-self-healing`/`failover-eks-to-oke`, plus `repository_dispatch` for Alertmanager self-healing, orchestrating `_reusable-smoke-validation.yml`).
 
 ## 6. TESTING, VALIDATION AND WORKFLOW
 

@@ -1,0 +1,51 @@
+name: Bootstrap GitOps Multicloud (OKE e EKS)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: gitops-multicloud-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap-oke:
+    name: Bootstrap OCI OKE
+    uses: ./.github/workflows/_reusable-k8s-bootstrap.yml
+    with:
+      target: oke
+    secrets: inherit
+
+  bootstrap-eks:
+    name: Bootstrap AWS EKS
+    uses: ./.github/workflows/_reusable-k8s-bootstrap.yml
+    with:
+      target: eks
+    secrets: inherit
+
+  execution-summary:
+    name: Resumo consolidado de bootstrap
+    if: always()
+    needs: [bootstrap-oke, bootstrap-eks]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publicar resumo paralelo OKE e EKS
+        if: always()
+        env:
+          OKE_STATUS: ${{ needs['bootstrap-oke'].result }}
+          EKS_STATUS: ${{ needs['bootstrap-eks'].result }}
+        run: |
+          set -u
+          {
+            echo "## Resumo — Bootstrap GitOps Multicloud"
+            echo
+            echo "| Cluster | Status |"
+            echo "|---|---|"
+            printf '| OCI OKE Warm Standby (`k8s/overlays/oci-prod`) | `%s` |\n' "${OKE_STATUS:-ignorado}"
+            printf '| AWS EKS Primary (`k8s/overlays/aws-primary`) | `%s` |\n' "${EKS_STATUS:-ignorado}"
+            echo
+            echo "Ambos os bootstraps são executados em paralelo sem inputs manuais; nenhuma credencial ou senha foi exposta."
+          } >> "${GITHUB_STEP_SUMMARY}"

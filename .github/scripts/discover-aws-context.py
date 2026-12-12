@@ -18,6 +18,8 @@ DEFAULT_OCI_FALLBACK_CIDR = "10.0.0.0/16"
 DEFAULT_PROJECT_TAG = "SolidaryTech"
 DEFAULT_ENVIRONMENT_TAG = "Production"
 CANDIDATE_IAM_ROLES = (
+    "LabEksClusterRole",
+    "LabEksNodeRole",
     "LabRole",
     "eksClusterRole",
     "AmazonEKSClusterRole",
@@ -254,21 +256,40 @@ def discover_eks_iam_roles(runner=run_cli_json) -> dict[str, str]:
         if has_ec2:
             ec2_candidates.append(entry)
 
-    # Prioriza role dedicada ao EKS para cluster_role e LabRole/dedicada EC2 para node_role
-    eks_candidates.sort(
-        key=lambda r: (
-            0 if r["eks_only"] else 1,
-            0 if "eks" in str(r["name"]).lower() else 1,
-            str(r["name"]),
-        )
-    )
-    ec2_candidates.sort(
-        key=lambda r: (
-            0 if r["ec2_only"] else 1,
-            0 if r["name"] == DEFAULT_LAB_ROLE_NAME else 1,
-            str(r["name"]),
-        )
-    )
+    def cluster_role_rank(role_entry: dict[str, object]) -> tuple[int, int, str]:
+        name_str = str(role_entry["name"])
+        low = name_str.lower()
+        if "labeksclusterrole" in low or "eksclusterrole" in low:
+            tier = 0
+        elif "eks" in low and bool(role_entry["eks_only"]):
+            tier = 1
+        elif bool(role_entry["eks_only"]):
+            tier = 2
+        elif name_str == DEFAULT_LAB_ROLE_NAME:
+            tier = 3
+        else:
+            tier = 4
+        return (tier, 0 if "labeksclusterrole" in low else 1, name_str)
+
+    def node_role_rank(role_entry: dict[str, object]) -> tuple[int, int, str]:
+        name_str = str(role_entry["name"])
+        low = name_str.lower()
+        if "labeksnoderole" in low or "eksnoderole" in low:
+            tier = 0
+        elif name_str == DEFAULT_LAB_ROLE_NAME:
+            tier = 1
+        elif "eks" in low and "node" in low:
+            tier = 2
+        elif not name_str.upper().startswith("EMR_"):
+            tier = 3
+        else:
+            # EMR_EC2_DefaultRole não possui AmazonEC2ContainerRegistryReadOnly;
+            # permanece como último recurso para evitar ImagePullBackOff nos add-ons do EKS.
+            tier = 4
+        return (tier, 0 if "labeksnoderole" in low else 1, name_str)
+
+    eks_candidates.sort(key=cluster_role_rank)
+    ec2_candidates.sort(key=node_role_rank)
 
     chosen_cluster = None
     chosen_node = None
@@ -356,7 +377,7 @@ def discover_eks_cluster(region: str, runner=run_cli_json) -> dict[str, str]:
     cluster_names = (listed or {}).get("clusters") or []
     if not cluster_names:
         raise DiscoveryError(
-            f"Nenhum cluster EKS encontrado na região {region}. Execute infra-aws-lifecycle.yml (aws-eks) primeiro."
+            f"Nenhum cluster EKS encontrado na região {region}. Execute infra-multicloud-lifecycle.yml (action=apply) primeiro."
         )
 
     matches = []
