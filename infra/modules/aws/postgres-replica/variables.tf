@@ -1,11 +1,11 @@
 variable "aws_region" {
-  description = "Região AWS onde a réplica PostgreSQL será provisionada"
+  description = "Região AWS onde a réplica PostgreSQL e a VPC base serão provisionadas"
   type        = string
   default     = "us-east-1"
 }
 
 variable "vpc_cidr" {
-  description = "Bloco CIDR da VPC dedicada à camada de dados na AWS"
+  description = "Bloco CIDR da VPC compartilhada entre a camada de dados e o cluster EKS na AWS"
   type        = string
   default     = "10.20.0.0/16"
 
@@ -15,21 +15,54 @@ variable "vpc_cidr" {
   }
 }
 
-variable "subnet_cidr" {
-  description = "Bloco CIDR da sub-rede da réplica PostgreSQL na AWS"
-  type        = string
-  default     = "10.20.1.0/24"
+variable "public_subnet_cidrs" {
+  description = "Lista de CIDRs das sub-redes públicas em pelo menos 2 Availability Zones (ex.: us-east-1a e us-east-1b)"
+  type        = list(string)
+  default     = ["10.20.1.0/24", "10.20.2.0/24"]
 
   validation {
-    condition     = can(cidrnetmask(var.subnet_cidr))
-    error_message = "subnet_cidr deve ser um bloco CIDR IPv4 válido."
+    condition = (
+      length(var.public_subnet_cidrs) >= 2 &&
+      alltrue([for cidr in var.public_subnet_cidrs : can(cidrnetmask(cidr))])
+    )
+    error_message = "public_subnet_cidrs deve conter ao menos 2 CIDRs IPv4 válidos em AZs distintas."
   }
 }
 
-variable "availability_zone" {
-  description = "Zona de disponibilidade opcional (quando vazia, utiliza a primeira AZ disponível da região)"
-  type        = string
-  default     = ""
+variable "private_subnet_cidrs" {
+  description = "Lista de CIDRs das sub-redes privadas em pelo menos 2 Availability Zones (ex.: us-east-1a e us-east-1b)"
+  type        = list(string)
+  default     = ["10.20.11.0/24", "10.20.12.0/24"]
+
+  validation {
+    condition = (
+      length(var.private_subnet_cidrs) >= 2 &&
+      alltrue([for cidr in var.private_subnet_cidrs : can(cidrnetmask(cidr))])
+    )
+    error_message = "private_subnet_cidrs deve conter ao menos 2 CIDRs IPv4 válidos em AZs distintas."
+  }
+}
+
+variable "availability_zones" {
+  description = "Lista opcional de Availability Zones (mínimo 2 quando informada; quando vazia, seleciona automaticamente as primeiras AZs disponíveis da região)"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.availability_zones) == 0 || length(var.availability_zones) >= 2
+    error_message = "availability_zones deve ficar vazia ou conter ao menos 2 Availability Zones distintas."
+  }
+}
+
+variable "eks_allowed_cidrs" {
+  description = "CIDRs adicionais opcionais de sub-redes EKS autorizados a acessar a réplica PostgreSQL em TCP/5432"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for cidr in var.eks_allowed_cidrs : can(cidrnetmask(cidr)) && cidr != "0.0.0.0/0"])
+    error_message = "eks_allowed_cidrs deve conter apenas CIDRs IPv4 válidos e nunca pode incluir 0.0.0.0/0."
+  }
 }
 
 variable "oci_authorized_cidrs" {
@@ -79,7 +112,7 @@ variable "ami_id" {
 }
 
 variable "associate_public_ip_address" {
-  description = "Associa IP público na interface da sub-rede para permitir saída HTTPS/PGDG sem NAT Gateway pago no Learner Lab"
+  description = "Associa IP público na sub-rede pública para permitir saída HTTPS/PGDG e EKS sem NAT Gateway pago no Learner Lab"
   type        = bool
   default     = true
 }

@@ -21,7 +21,7 @@ locals {
 resource "aws_instance" "pg_replica" {
   ami                         = local.resolved_ami_id
   instance_type               = var.instance_type
-  subnet_id                   = aws_subnet.pg_replica.id
+  subnet_id                   = aws_subnet.public[0].id
   vpc_security_group_ids      = [aws_security_group.pg_replica.id]
   associate_public_ip_address = var.associate_public_ip_address
   iam_instance_profile        = var.lab_instance_profile_name
@@ -41,7 +41,7 @@ resource "aws_instance" "pg_replica" {
 
   user_data = templatefile("${path.module}/templates/postgres-replica-userdata.sh.tftpl", {
     aws_region                 = var.aws_region
-    subnet_cidr                = var.subnet_cidr
+    internal_allowed_cidrs     = local.internal_allowed_cidrs
     oci_authorized_cidrs       = var.oci_authorized_cidrs
     oci_primary_pg_host        = var.oci_primary_pg_host
     oci_primary_pg_port        = var.oci_primary_pg_port

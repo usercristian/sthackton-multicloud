@@ -15,6 +15,7 @@ on:
       - "infra/**/*.sh"
       - "k8s/base/**"
       - "k8s/overlays/oci-prod/**"
+      - "k8s/overlays/aws-primary/**"
   pull_request:
     branches: ["master"]
     paths:
@@ -29,6 +30,7 @@ on:
       - "infra/**/*.sh"
       - "k8s/base/**"
       - "k8s/overlays/oci-prod/**"
+      - "k8s/overlays/aws-primary/**"
   workflow_dispatch:
 
 permissions:
@@ -90,9 +92,11 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           go install sigs.k8s.io/kustomize/kustomize/v5@v5.6.0
 
-      - name: Validar overlay OCI de produção
+      - name: Validar overlays OCI e AWS (Kustomize)
         id: kustomize_validation
-        run: kustomize build k8s/overlays/oci-prod --load-restrictor LoadRestrictionsNone >/dev/null
+        run: |
+          kustomize build k8s/overlays/oci-prod --load-restrictor LoadRestrictionsNone >/dev/null
+          kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone >/dev/null
 
   local-compose-integration:
     name: Local Docker Compose integration
@@ -254,20 +258,23 @@ jobs:
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::7}"
-          KUSTOMIZATION="k8s/overlays/oci-prod/kustomization.yaml"
+          KUSTOMIZATIONS=(
+            "k8s/overlays/oci-prod/kustomization.yaml"
+            "k8s/overlays/aws-primary/kustomization.yaml"
+          )
 
           git checkout -B master
           git pull --rebase origin master
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          python3 - "${KUSTOMIZATION}" <<'PY'
+          python3 - "${KUSTOMIZATIONS[@]}" <<'PY'
           import os
           import re
           import sys
           from pathlib import Path
 
-          manifest = Path(sys.argv[1])
+          manifests = [Path(p) for p in sys.argv[1:]]
           services = {
               "donation-service": (
                   os.environ.get("UPDATE_DONATION", ""),
@@ -305,63 +312,64 @@ jobs:
               print("Nenhum serviço selecionado para atualização GitOps.")
               raise SystemExit(0)
 
-          lines = manifest.read_text().splitlines(keepends=True)
-          new_lines = []
-          current_service = None
-          updates = {name: 0 for name in selected}
-          pending_digest = None
+          for manifest in manifests:
+              lines = manifest.read_text().splitlines(keepends=True)
+              new_lines = []
+              current_service = None
+              updates = {name: 0 for name in selected}
+              pending_digest = None
 
-          for line in lines:
-              if line.startswith("  - name: "):
-                  if pending_digest is not None:
-                      new_lines.append(f"    digest: {pending_digest}\n")
-                      pending_digest = None
-                  current_service = line.removeprefix("  - name: ").strip().rsplit("/", 1)[-1]
-                  new_lines.append(line)
-                  continue
-
-              if current_service in selected:
-                  image_name, image_tag, image_digest = selected[current_service]
-                  if line.startswith("    newName: "):
-                      new_lines.append(f"    newName: {image_name}\n")
-                      continue
-                  if line.startswith("    newTag: "):
-                      new_lines.append(f"    newTag: {image_tag}\n")
-                      pending_digest = image_digest
-                      updates[current_service] += 1
-                      continue
-                  if line.startswith("    digest: "):
+              for line in lines:
+                  if line.startswith("  - name: "):
                       if pending_digest is not None:
                           new_lines.append(f"    digest: {pending_digest}\n")
                           pending_digest = None
-                      else:
-                          new_lines.append(f"    digest: {image_digest}\n")
+                      current_service = line.removeprefix("  - name: ").strip().rsplit("/", 1)[-1]
+                      new_lines.append(line)
                       continue
 
-              if pending_digest is not None and not line.startswith("    "):
+                  if current_service in selected:
+                      image_name, image_tag, image_digest = selected[current_service]
+                      if line.startswith("    newName: "):
+                          new_lines.append(f"    newName: {image_name}\n")
+                          continue
+                      if line.startswith("    newTag: "):
+                          new_lines.append(f"    newTag: {image_tag}\n")
+                          pending_digest = image_digest
+                          updates[current_service] += 1
+                          continue
+                      if line.startswith("    digest: "):
+                          if pending_digest is not None:
+                              new_lines.append(f"    digest: {pending_digest}\n")
+                              pending_digest = None
+                          else:
+                              new_lines.append(f"    digest: {image_digest}\n")
+                          continue
+
+                  if pending_digest is not None and not line.startswith("    "):
+                      new_lines.append(f"    digest: {pending_digest}\n")
+                      pending_digest = None
+                      current_service = None
+
+                  new_lines.append(line)
+
+              if pending_digest is not None:
                   new_lines.append(f"    digest: {pending_digest}\n")
-                  pending_digest = None
-                  current_service = None
 
-              new_lines.append(line)
+              invalid = [name for name, count in updates.items() if count != 1]
+              if invalid:
+                  raise SystemExit(f"Esperada uma única entrada por serviço em {manifest}: {', '.join(invalid)}")
 
-          if pending_digest is not None:
-              new_lines.append(f"    digest: {pending_digest}\n")
-
-          invalid = [name for name, count in updates.items() if count != 1]
-          if invalid:
-              raise SystemExit(f"Esperada uma única entrada por serviço: {', '.join(invalid)}")
-
-          manifest.write_text("".join(new_lines))
-          print(f"Serviços atualizados com tag imutável e digest: {', '.join(sorted(selected))}")
+              manifest.write_text("".join(new_lines))
+              print(f"{manifest}: atualizados {', '.join(sorted(selected))}")
           PY
 
-          if git diff --quiet -- "${KUSTOMIZATION}"; then
+          if git diff --quiet -- "${KUSTOMIZATIONS[@]}"; then
             echo "As referências GitOps já correspondem ao SHA ${SHORT_SHA}; nenhum commit necessário."
             exit 0
           fi
 
-          git add -- "${KUSTOMIZATION}"
+          git add -- "${KUSTOMIZATIONS[@]}"
           git commit -m "chore(gitops): update ghcr image refs to sha-${SHORT_SHA} [skip ci]"
           git pull --rebase origin master
           git push origin HEAD:master

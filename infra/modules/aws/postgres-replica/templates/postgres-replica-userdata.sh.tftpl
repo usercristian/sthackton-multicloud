@@ -94,8 +94,10 @@ local   all             all                                     scram-sha-256
 hostssl all             all             127.0.0.1/32            scram-sha-256
 hostssl all             all             ::1/128                 scram-sha-256
 
-# Sub-rede interna AWS (SSL/TLS obrigatorio)
-hostssl all             all             ${subnet_cidr}          scram-sha-256
+# Sub-redes internas e EKS na VPC AWS (SSL/TLS obrigatorio)
+%{ for cidr in internal_allowed_cidrs ~}
+hostssl all             all             ${cidr}                 scram-sha-256
+%{ endfor ~}
 
 # CIDRs autorizados da OCI (SSL/TLS obrigatorio)
 %{ for cidr in oci_authorized_cidrs ~}

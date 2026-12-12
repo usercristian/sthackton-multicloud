@@ -3,7 +3,8 @@ data "aws_availability_zones" "available" {
 }
 
 locals {
-  selected_az = var.availability_zone != "" ? var.availability_zone : data.aws_availability_zones.available.names[0]
+  selected_azs           = length(var.availability_zones) >= 2 ? var.availability_zones : slice(data.aws_availability_zones.available.names, 0, max(length(var.public_subnet_cidrs), length(var.private_subnet_cidrs)))
+  internal_allowed_cidrs = distinct(concat(var.public_subnet_cidrs, var.private_subnet_cidrs, var.eks_allowed_cidrs))
 }
 
 resource "aws_vpc" "data" {
@@ -24,18 +25,37 @@ resource "aws_internet_gateway" "data" {
   })
 }
 
-resource "aws_subnet" "pg_replica" {
+resource "aws_subnet" "public" {
+  count = length(var.public_subnet_cidrs)
+
   vpc_id                  = aws_vpc.data.id
-  cidr_block              = var.subnet_cidr
-  availability_zone       = local.selected_az
+  cidr_block              = var.public_subnet_cidrs[count.index]
+  availability_zone       = local.selected_azs[count.index % length(local.selected_azs)]
   map_public_ip_on_launch = var.associate_public_ip_address
 
   tags = merge(var.tags, {
-    Name = "solidarytech-aws-pg-replica-subnet"
+    Name                     = "solidarytech-aws-public-${count.index + 1}"
+    Tier                     = "public"
+    "kubernetes.io/role/elb" = "1"
   })
 }
 
-resource "aws_route_table" "pg_replica" {
+resource "aws_subnet" "private" {
+  count = length(var.private_subnet_cidrs)
+
+  vpc_id                  = aws_vpc.data.id
+  cidr_block              = var.private_subnet_cidrs[count.index]
+  availability_zone       = local.selected_azs[count.index % length(local.selected_azs)]
+  map_public_ip_on_launch = false
+
+  tags = merge(var.tags, {
+    Name                              = "solidarytech-aws-private-${count.index + 1}"
+    Tier                              = "private"
+    "kubernetes.io/role/internal-elb" = "1"
+  })
+}
+
+resource "aws_route_table" "public" {
   vpc_id = aws_vpc.data.id
 
   route {
@@ -44,18 +64,35 @@ resource "aws_route_table" "pg_replica" {
   }
 
   tags = merge(var.tags, {
-    Name = "solidarytech-aws-pg-replica-rt"
+    Name = "solidarytech-aws-public-rt"
   })
 }
 
-resource "aws_route_table_association" "pg_replica" {
-  subnet_id      = aws_subnet.pg_replica.id
-  route_table_id = aws_route_table.pg_replica.id
+resource "aws_route_table_association" "public" {
+  count = length(aws_subnet.public)
+
+  subnet_id      = aws_subnet.public[count.index].id
+  route_table_id = aws_route_table.public.id
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.data.id
+
+  tags = merge(var.tags, {
+    Name = "solidarytech-aws-private-rt"
+  })
+}
+
+resource "aws_route_table_association" "private" {
+  count = length(aws_subnet.private)
+
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private.id
 }
 
 resource "aws_security_group" "pg_replica" {
   name        = "solidarytech-sg-pg-replica"
-  description = "Restringe TCP/5432 exclusivamente aos CIDRs autorizados da OCI e a sub-rede interna AWS"
+  description = "Restringe TCP/5432 exclusivamente aos CIDRs autorizados da OCI e as sub-redes internas/EKS da VPC AWS"
   vpc_id      = aws_vpc.data.id
 
   ingress {
@@ -67,11 +104,11 @@ resource "aws_security_group" "pg_replica" {
   }
 
   ingress {
-    description = "PostgreSQL 15 via SSL/TLS a partir da sub-rede interna AWS"
+    description = "PostgreSQL 15 via SSL/TLS a partir das sub-redes internas e do cluster EKS na VPC AWS"
     from_port   = 5432
     to_port     = 5432
     protocol    = "tcp"
-    cidr_blocks = [var.subnet_cidr]
+    cidr_blocks = local.internal_allowed_cidrs
   }
 
   egress {

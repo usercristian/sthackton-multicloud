@@ -1,0 +1,395 @@
+name: Failover DR (EKS -> OKE Warm Standby)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_failover:
+        description: "Digite 'yes' para confirmar a ativação da contingência no OKE Warm Standby"
+        required: true
+        default: ""
+        type: string
+      target_replicas:
+        description: "Quantidade de réplicas para os 3 microsserviços no OKE"
+        required: false
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+      reason:
+        description: "Motivo auditável da contingência (ex: expiração da sessão AWS Academy ou indisponibilidade do EKS)"
+        required: false
+        default: "Expiração da sessão AWS Academy ou falha do cluster EKS primário"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dr-failover-eks-to-oke
+  cancel-in-progress: false
+
+jobs:
+  failover-to-oke:
+    name: Ativar contingência no OKE Warm Standby (OCI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+      OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_CLI_REGION: sa-saopaulo-1
+      SUPPRESS_LABEL_WARNING: "True"
+      CONFIRM_FAILOVER: ${{ inputs.confirm_failover }}
+      TARGET_REPLICAS: ${{ inputs.target_replicas }}
+      FAILOVER_REASON: ${{ inputs.reason }}
+    steps:
+      - name: Checkout do código
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Validar confirmação explícita de failover
+        id: confirm
+        run: |
+          set -euo pipefail
+          if [[ "${CONFIRM_FAILOVER}" != "yes" ]]; then
+            echo "ERRO: Confirmação inválida. Informe confirm_failover='yes' para acionar o failover." >&2
+            exit 1
+          fi
+          echo "started_utc=$(date -u +%FT%TZ)" >> "${GITHUB_OUTPUT}"
+          echo "Failover autorizado para OKE Warm Standby (réplicas alvo: ${TARGET_REPLICAS})."
+
+      - name: Setup Python para OCI CLI
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar OCI CLI
+        id: install-oci-cli
+        run: python -m pip install --disable-pip-version-check oci-cli
+
+      - name: Setup Terraform
+        id: setup-terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Setup kubectl
+        id: setup-kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.4
+
+      - name: Configurar OCI CLI e credenciais locais
+        id: configure-oci
+        env:
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          : "${OCI_CLI_TENANCY:?Secret OCI_TENANCY_OCID não configurado}"
+          : "${OCI_CLI_USER:?Secret OCI_USER_OCID não configurado}"
+          : "${OCI_CLI_FINGERPRINT:?Secret OCI_FINGERPRINT não configurado}"
+          : "${OCI_CLI_KEY_CONTENT:?Secret OCI_PRIVATE_KEY não configurado}"
+          : "${OCI_CLI_COMPARTMENT:?Secret OCI_COMPARTMENT_OCID não configurado}"
+
+          mkdir -m 700 -p "${HOME}/.oci"
+          umask 077
+          OCI_KEY_FILE="${HOME}/.oci/oci_api_key.pem"
+          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" \
+            "${OCI_CLI_FINGERPRINT}" \
+            "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" \
+            "${OCI_KEY_FILE}" > "${HOME}/.oci/config"
+
+          {
+            echo "OCI_TENANCY_OCID=${OCI_CLI_TENANCY}"
+            echo "OCI_USER_OCID=${OCI_CLI_USER}"
+            echo "OCI_FINGERPRINT=${OCI_CLI_FINGERPRINT}"
+            echo "OCI_REGION=${OCI_CLI_REGION}"
+            echo "OCI_PRIVATE_KEY_PATH=${OCI_KEY_FILE}"
+            echo "TF_VAR_private_key_path=${OCI_KEY_FILE}"
+          } >> "${GITHUB_ENV}"
+          unset OCI_CLI_KEY_CONTENT
+
+      - name: Ler outputs oficiais do OKE no state remoto OCI
+        id: oci-state
+        working-directory: infra/environments/oci-prod
+        run: |
+          set -euo pipefail
+          set +x
+
+          TENANCY_NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get \
+            --query 'data' --raw-output)
+          terraform init -input=false \
+            -backend-config="namespace=${TENANCY_NAMESPACE}" \
+            -backend-config="bucket=solidarytech-tfstate-prod" \
+            -backend-config="key=oci-prod/terraform.tfstate" \
+            -backend-config="region=${OCI_CLI_REGION}" >/dev/null
+
+          OUTPUTS=$(terraform output -json)
+          OKE_CLUSTER_ID=$(jq -r '.oke_cluster_id.value // empty' <<<"${OUTPUTS}")
+          if [[ -z "${OKE_CLUSTER_ID}" ]]; then
+            echo "ERRO: Cluster OKE Warm Standby não encontrado no state OCI. Provisione via infra-oci-lifecycle.yml primeiro." >&2
+            exit 1
+          fi
+
+          CLUSTER_STATE=$(oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster get \
+            --cluster-id "${OKE_CLUSTER_ID}" \
+            --query 'data."lifecycle-state"' \
+            --raw-output)
+          if [[ "${CLUSTER_STATE}" != "ACTIVE" ]]; then
+            echo "ERRO: Cluster OKE não está ACTIVE (estado: ${CLUSTER_STATE})." >&2
+            exit 1
+          fi
+
+          echo "OKE_CLUSTER_ID=${OKE_CLUSTER_ID}" >> "${GITHUB_ENV}"
+          echo "cluster_state=${CLUSTER_STATE}" >> "${GITHUB_OUTPUT}"
+          echo "Cluster OKE Warm Standby validado em estado ACTIVE."
+
+      - name: Liberar temporariamente TCP/6443 do runner na Security List OCI
+        id: open-6443
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          is_ipv4() {
+            python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$1" >/dev/null 2>&1
+          }
+
+          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || RUNNER_IP=""
+          if ! is_ipv4 "${RUNNER_IP}"; then
+            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]') || RUNNER_IP=""
+          fi
+          if ! is_ipv4 "${RUNNER_IP}"; then
+            echo "ERRO: Não foi possível obter IPv4 público do runner." >&2
+            exit 1
+          fi
+          RUNNER_CIDR="${RUNNER_IP}/32"
+
+          SECURITY_LIST_ID=$(oci network security-list list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" \
+            --display-name "solidarytech-sl-public-lb" \
+            --lifecycle-state AVAILABLE \
+            --all \
+            --query 'data[0].id' \
+            --raw-output)
+          if [[ -z "${SECURITY_LIST_ID}" || "${SECURITY_LIST_ID}" == "null" ]]; then
+            echo "ERRO: Security List 'solidarytech-sl-public-lb' não encontrada." >&2
+            exit 1
+          fi
+
+          SOURCE_FILE="${RUNNER_TEMP}/failover-sl-source.json"
+          UPDATE_FILE="${RUNNER_TEMP}/failover-sl-update.json"
+          RULE_DESC="temp-dr-failover-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          oci network security-list get \
+            --security-list-id "${SECURITY_LIST_ID}" \
+            --query 'data."ingress-security-rules"' > "${SOURCE_FILE}"
+
+          ADD_RES=$(python3 infra/scripts/oci-self-healing-security-list.py \
+            add "${SOURCE_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
+          RULE_ADDED=$(jq -r '.rule_added' <<<"${ADD_RES}")
+
+          {
+            echo "SECURITY_LIST_ID=${SECURITY_LIST_ID}"
+            echo "RUNNER_CIDR=${RUNNER_CIDR}"
+            echo "FAILOVER_RULE_DESC=${RULE_DESC}"
+          } >> "${GITHUB_ENV}"
+
+          if [[ "${RULE_ADDED}" == "true" ]]; then
+            oci network security-list update \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" \
+              --force \
+              --wait-for-state AVAILABLE \
+              --max-wait-seconds 180 >/dev/null
+            echo "Acesso temporário TCP/6443 liberado para o runner."
+          fi
+
+      - name: Validar OKE, escalar microsserviços e executar smoke test DR
+        id: failover-exec
+        run: |
+          set -euo pipefail
+          set +x
+
+          mkdir -p "${HOME}/.kube"
+          chmod 700 "${HOME}/.kube"
+          oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
+            --cluster-id "${OKE_CLUSTER_ID}" \
+            --file "${HOME}/.kube/config" \
+            --overwrite \
+            --token-version 2.0.0 \
+            --kube-endpoint PUBLIC_ENDPOINT >/dev/null
+          chmod 600 "${HOME}/.kube/config"
+
+          kubectl get --raw='/readyz' >/dev/null
+          kubectl wait --for=condition=Ready nodes --all --timeout=180s
+
+          for deploy in ngo-service donation-service volunteer-service; do
+            kubectl -n solidarytech scale "deployment/${deploy}" --replicas="${TARGET_REPLICAS}"
+          done
+          for deploy in ngo-service donation-service volunteer-service; do
+            kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s
+          done
+
+          TRAEFIK_ENDPOINT=$(kubectl -n traefik get service traefik -o json \
+            | jq -r '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty')
+          if [[ -z "${TRAEFIK_ENDPOINT}" ]]; then
+            echo "ERRO: Endereço externo do Load Balancer Traefik não disponível no OKE." >&2
+            exit 1
+          fi
+
+          check_route() {
+            local path="$1"
+            local code
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "http://${TRAEFIK_ENDPOINT}${path}" || printf '000')
+            printf '%s' "${code}"
+          }
+
+          NGO_HEALTH_CODE=$(check_route "/ngos/health")
+          NGO_LIST_CODE=$(check_route "/ngos")
+          DONATION_HEALTH_CODE=$(check_route "/donations/health")
+          DONATION_LIST_CODE=$(check_route "/donations")
+          VOLUNTEER_HEALTH_CODE=$(check_route "/volunteers/health")
+          VOLUNTEER_LIST_CODE=$(check_route "/volunteers/1")
+
+          {
+            echo "traefik_endpoint=${TRAEFIK_ENDPOINT}"
+            echo "ngo_health=${NGO_HEALTH_CODE}"
+            echo "ngo_list=${NGO_LIST_CODE}"
+            echo "donation_health=${DONATION_HEALTH_CODE}"
+            echo "donation_list=${DONATION_LIST_CODE}"
+            echo "volunteer_health=${VOLUNTEER_HEALTH_CODE}"
+            echo "volunteer_list=${VOLUNTEER_LIST_CODE}"
+            echo "completed_utc=$(date -u +%FT%TZ)"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [[ "${NGO_HEALTH_CODE}" != "200" || "${NGO_LIST_CODE}" != "200" || \
+                "${DONATION_HEALTH_CODE}" != "200" || "${DONATION_LIST_CODE}" != "200" || \
+                "${VOLUNTEER_HEALTH_CODE}" != "200" ]]; then
+            echo "ERRO: Falha nos smoke tests obrigatórios em /ngos, /donations ou /volunteers/health." >&2
+            exit 1
+          fi
+
+          if [[ "${VOLUNTEER_LIST_CODE}" != "200" ]]; then
+            echo "AVISO: GET /volunteers/1 retornou HTTP ${VOLUNTEER_LIST_CODE} (esperado quando a sessão AWS Academy e o acesso ao DynamoDB estiverem expirados)."
+          fi
+
+      - name: Revogar acesso temporário TCP/6443 na Security List OCI
+        id: revoke-6443
+        if: always()
+        run: |
+          set -euo pipefail
+          set +x
+
+          cleanup_local() {
+            rm -f -- \
+              "${HOME}/.oci/config" \
+              "${HOME}/.oci/oci_api_key.pem" \
+              "${HOME}/.kube/config" \
+              "${RUNNER_TEMP}/failover-sl-source.json" \
+              "${RUNNER_TEMP}/failover-sl-current.json" \
+              "${RUNNER_TEMP}/failover-sl-update.json"
+          }
+          trap cleanup_local EXIT
+
+          if [[ -z "${SECURITY_LIST_ID:-}" || -z "${RUNNER_CIDR:-}" || -z "${FAILOVER_RULE_DESC:-}" ]]; then
+            echo "Nenhuma regra temporária foi registrada para revogação."
+            exit 0
+          fi
+
+          CURRENT_FILE="${RUNNER_TEMP}/failover-sl-current.json"
+          UPDATE_FILE="${RUNNER_TEMP}/failover-sl-update.json"
+          REVOKED=0
+          for attempt in 1 2 3; do
+            oci network security-list get \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --query 'data."ingress-security-rules"' > "${CURRENT_FILE}"
+            REMOVED=$(python3 infra/scripts/oci-self-healing-security-list.py \
+              remove "${CURRENT_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${FAILOVER_RULE_DESC}")
+            if [[ "${REMOVED}" -eq 0 ]]; then
+              REVOKED=1
+              break
+            fi
+            if oci network security-list update \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" \
+              --force \
+              --wait-for-state AVAILABLE \
+              --max-wait-seconds 180 >/dev/null; then
+              REVOKED=1
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+
+          if [[ "${REVOKED}" -ne 1 ]]; then
+            echo "ERRO: Não foi possível revogar a regra temporária TCP/6443." >&2
+            exit 1
+          fi
+
+          oci network security-list get \
+            --security-list-id "${SECURITY_LIST_ID}" \
+            --query 'data."ingress-security-rules"' > "${CURRENT_FILE}"
+          python3 infra/scripts/oci-self-healing-security-list.py \
+            check "${CURRENT_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${FAILOVER_RULE_DESC}" >/dev/null
+          echo "Acesso temporário TCP/6443 revogado e confirmado ausente."
+
+      - name: Publicar relatório de transição DR e checklist de Failback
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          STARTED_UTC: ${{ steps.confirm.outputs.started_utc }}
+          COMPLETED_UTC: ${{ steps.failover-exec.outputs.completed_utc }}
+          CLUSTER_STATE: ${{ steps.oci-state.outputs.cluster_state }}
+          TRAEFIK_ENDPOINT: ${{ steps.failover-exec.outputs.traefik_endpoint }}
+          NGO_HEALTH: ${{ steps.failover-exec.outputs.ngo_health }}
+          NGO_LIST: ${{ steps.failover-exec.outputs.ngo_list }}
+          DONATION_HEALTH: ${{ steps.failover-exec.outputs.donation_health }}
+          DONATION_LIST: ${{ steps.failover-exec.outputs.donation_list }}
+          VOLUNTEER_HEALTH: ${{ steps.failover-exec.outputs.volunteer_health }}
+          VOLUNTEER_LIST: ${{ steps.failover-exec.outputs.volunteer_list }}
+          REVOKE_STATUS: ${{ steps.revoke-6443.outcome }}
+        run: |
+          set -u
+          set +x
+          {
+            echo "## Relatório de Failover DR (AWS EKS -> OCI OKE Warm Standby)"
+            echo
+            echo "| Item | Estado / Valor |"
+            echo "|---|---|"
+            printf '| Status da transição | `%s` |\n' "${JOB_STATUS}"
+            printf '| Início / Conclusão (UTC) | `%s` / `%s` |\n' "${STARTED_UTC:-n/a}" "${COMPLETED_UTC:-n/a}"
+            printf '| Motivo registrado | %s |\n' "${FAILOVER_REASON}"
+            printf '| Cluster OKE Warm Standby | `%s` (réplicas alvo: `%s`) |\n' "${CLUSTER_STATE:-não validado}" "${TARGET_REPLICAS}"
+            printf '| Endpoint Traefik OCI | `%s` |\n' "${TRAEFIK_ENDPOINT:-indisponível}"
+            printf '| Revogação TCP/6443 | `%s` |\n' "${REVOKE_STATUS:-não executada}"
+            echo
+            echo "### Smoke Tests Pós-Failover"
+            echo
+            echo "| Rota | HTTP Status |"
+            echo "|---|---|"
+            printf '| `GET /ngos/health` | `%s` |\n' "${NGO_HEALTH:-n/a}"
+            printf '| `GET /ngos` | `%s` |\n' "${NGO_LIST:-n/a}"
+            printf '| `GET /donations/health` | `%s` |\n' "${DONATION_HEALTH:-n/a}"
+            printf '| `GET /donations` | `%s` |\n' "${DONATION_LIST:-n/a}"
+            printf '| `GET /volunteers/health` | `%s` |\n' "${VOLUNTEER_HEALTH:-n/a}"
+            printf '| `GET /volunteers/1` | `%s` |\n' "${VOLUNTEER_LIST:-n/a}"
+            echo
+            echo "Nota: se a contingência foi causada por expiração da sessão AWS Academy, o `volunteer-service` permanece operacional no `/health`, mas consultas ao DynamoDB (`GET /volunteers/1`) dependem da renovação do bloco `AWS_CREDENTIALS`."
+            echo
+            echo "### Passos de Failback Controlado (OCI -> AWS)"
+            echo
+            echo "1. Renove a sessão no AWS Academy Learner Lab e atualize o GitHub Secret `AWS_CREDENTIALS`."
+            echo "2. Execute `aws-academy-preflight.yml` para confirmar credenciais STS e papéis IAM."
+            echo "3. Caso a réplica PostgreSQL 15 na AWS tenha sido promovida anteriormente, isole escritas para evitar split-brain e resincronize os dados antes de reativar `sub_oci_ngos` e `sub_oci_donations`."
+            echo "4. Reprovisione `aws-eks` via `infra-aws-lifecycle.yml` (se destruído) e execute `gitops-eks-bootstrap.yml`."
+            echo "5. Valide `/ngos`, `/donations` e `/volunteers/1` no endpoint do EKS e reduza/desative o OKE Warm Standby conforme janela FinOps."
+          } >> "${GITHUB_STEP_SUMMARY}"

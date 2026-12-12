@@ -2,22 +2,6 @@ name: Preflight AWS Academy
 
 on:
   workflow_dispatch:
-    inputs:
-      aws_region:
-        description: "Região AWS para validação não destrutiva"
-        required: false
-        default: "us-east-1"
-        type: string
-      lab_role_name:
-        description: "Nome da IAM Role pré-existente no AWS Academy Learner Lab"
-        required: false
-        default: "LabRole"
-        type: string
-      lab_instance_profile_name:
-        description: "Nome do Instance Profile pré-existente no AWS Academy Learner Lab"
-        required: false
-        default: "LabInstanceProfile"
-        type: string
 
 permissions:
   contents: read
@@ -32,10 +16,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      AWS_REGION: ${{ inputs.aws_region }}
-      AWS_DEFAULT_REGION: ${{ inputs.aws_region }}
-      LAB_ROLE_NAME: ${{ inputs.lab_role_name }}
-      LAB_INSTANCE_PROFILE_NAME: ${{ inputs.lab_instance_profile_name }}
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      LAB_ROLE_NAME: LabRole
+      LAB_INSTANCE_PROFILE_NAME: LabInstanceProfile
     steps:
       - name: Checkout do código
         id: checkout
@@ -128,6 +112,133 @@ jobs:
           if aws iam get-role --role-name "AWSServiceRoleForAmazonEKS" >/dev/null 2>&1; then
             EKS_SLR_STATUS="já existe (AWSServiceRoleForAmazonEKS)"
           fi
+
+          # 0. Inspeção não destrutiva de papéis IAM e AssumeRolePolicyDocument (eks vs ec2)
+          ROLES_JSON_FILE="${RUNNER_TEMP}/aws-iam-roles.json"
+          IAM_DISCOVERY_MODE="get-role"
+          if LIST_ROLES_OUT=$(aws iam list-roles --max-items 100 --output json 2>/dev/null); then
+            IAM_DISCOVERY_MODE="list-roles"
+            printf '%s\n' "${LIST_ROLES_OUT}" > "${ROLES_JSON_FILE}"
+          else
+            CANDIDATE_ROLES=(
+              "${LAB_ROLE_NAME}"
+              "eksClusterRole"
+              "AmazonEKSClusterRole"
+              "AmazonEKSNodeRole"
+              "eksNodeRole"
+              "AWSServiceRoleForAmazonEKS"
+            )
+            printf '{"Roles":[]}\n' > "${ROLES_JSON_FILE}"
+            for role_candidate in "${CANDIDATE_ROLES[@]}"; do
+              if ROLE_OUT=$(aws iam get-role --role-name "${role_candidate}" --output json 2>/dev/null); then
+                jq --argjson role "$(jq '.Role' <<<"${ROLE_OUT}")" '.Roles += [$role]' \
+                  "${ROLES_JSON_FILE}" > "${ROLES_JSON_FILE}.tmp"
+                mv "${ROLES_JSON_FILE}.tmp" "${ROLES_JSON_FILE}"
+              fi
+            done
+          fi
+
+          ROLE_ANALYSIS=$(CALLER_ACCOUNT="${CALLER_ACCOUNT}" \
+            MASKED_ACCOUNT="${MASKED_ACCOUNT}" \
+            IAM_DISCOVERY_MODE="${IAM_DISCOVERY_MODE}" \
+            python3 - "${ROLES_JSON_FILE}" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          roles = data.get("Roles") or []
+          account = os.environ.get("CALLER_ACCOUNT", "")
+          masked = os.environ.get("MASKED_ACCOUNT", "****")
+          mode = os.environ.get("IAM_DISCOVERY_MODE", "get-role")
+
+          def extract_services(doc):
+              if isinstance(doc, str):
+                  try:
+                      doc = json.loads(unquote(doc))
+                  except Exception:
+                      return []
+              if not isinstance(doc, dict):
+                  return []
+              stmts = doc.get("Statement", [])
+              if isinstance(stmts, dict):
+                  stmts = [stmts]
+              services = set()
+              for stmt in stmts:
+                  if not isinstance(stmt, dict) or stmt.get("Effect") != "Allow":
+                      continue
+                  principal = stmt.get("Principal") or {}
+                  svc = principal.get("Service") if isinstance(principal, dict) else None
+                  if isinstance(svc, str):
+                      services.add(svc)
+                  elif isinstance(svc, list):
+                      services.update(str(item) for item in svc)
+              return sorted(services)
+
+          eks_roles = []
+          ec2_roles = []
+          rows = []
+
+          for role in roles:
+              name = role.get("RoleName", "")
+              arn = role.get("Arn", "")
+              path = role.get("Path", "")
+              services = extract_services(role.get("AssumeRolePolicyDocument"))
+              is_slr = path.startswith("/aws-service-role/") or name.startswith("AWSServiceRoleFor")
+              has_eks = "eks.amazonaws.com" in services
+              has_ec2 = "ec2.amazonaws.com" in services
+
+              if has_eks and not is_slr:
+                  eks_roles.append(name)
+              if has_ec2 and not is_slr:
+                  ec2_roles.append(name)
+
+              if has_eks or has_ec2 or name in ("LabRole", "eksClusterRole", "AWSServiceRoleForAmazonEKS"):
+                  masked_arn = arn.replace(account, masked) if account else arn
+                  svc_str = ", ".join(services) if services else "nenhum service principal"
+                  role_type = "Service-Linked Role" if is_slr else "Role passável"
+                  rows.append(f"| `{name}` | `{masked_arn}` | {role_type} | `{svc_str}` |")
+
+          distinct_pair = any(
+              c != n for c in eks_roles for n in ec2_roles
+          )
+          if not rows:
+              rows.append(
+                  f"| Nenhuma role acessível via `{mode}` | N/A | Leitura IAM restrita | Verifique permissões iam:ListRoles / iam:GetRole |"
+              )
+
+          if distinct_pair:
+              verdict = (
+                  f"atendido: encontradas roles distintas para cluster EKS ({', '.join(eks_roles)}) "
+                  f"e Node Group EC2 ({', '.join(ec2_roles)})"
+              )
+          elif eks_roles and ec2_roles and set(eks_roles) == set(ec2_roles):
+              verdict = (
+                  f"atenção: apenas um único papel compartilhado ({', '.join(eks_roles)}) confia em "
+                  "eks.amazonaws.com e ec2.amazonaws.com; aws-eks exige cluster_role_arn != node_role_arn"
+              )
+          else:
+              verdict = (
+                  f"não atendido ou indeterminado (eks.amazonaws.com={', '.join(eks_roles) or 'nenhuma'}; "
+                  f"ec2.amazonaws.com={', '.join(ec2_roles) or 'nenhuma'})"
+              )
+
+          print(json.dumps({
+              "mode": mode,
+              "distinct_pair": distinct_pair,
+              "eks_roles": eks_roles,
+              "ec2_roles": ec2_roles,
+              "verdict": verdict,
+              "table": "\n".join(rows),
+          }))
+          PY
+          )
+          rm -f -- "${ROLES_JSON_FILE}" "${ROLES_JSON_FILE}.tmp"
+          IAM_ROLES_TABLE=$(jq -r '.table' <<<"${ROLE_ANALYSIS}")
+          IAM_DISTINCT_PAIR=$(jq -r '.distinct_pair' <<<"${ROLE_ANALYSIS}")
+          IAM_ROLES_VERDICT=$(jq -r '.verdict' <<<"${ROLE_ANALYSIS}")
 
           # 1. Simulação de políticas IAM (quando permitida pelo Lab)
           SIM_AVAILABLE="false"
@@ -293,6 +404,16 @@ jobs:
             printf '| Instance Profile (%s) | %s |\n' "${LAB_INSTANCE_PROFILE_NAME}" "${INSTANCE_PROFILE_STATUS}"
             printf '| EKS Service-Linked Role | %s |\n' "${EKS_SLR_STATUS}"
             echo
+            echo "### Diagnóstico de Papéis IAM para EKS (AssumeRolePolicyDocument)"
+            echo
+            printf -- '- Modo de descoberta IAM: `%s`\n' "${IAM_DISCOVERY_MODE}"
+            printf -- '- Par de papéis distintos (eks.amazonaws.com vs ec2.amazonaws.com): `%s`\n' "${IAM_DISTINCT_PAIR}"
+            printf -- '- Parecer IAM EKS: %s.\n' "${IAM_ROLES_VERDICT}"
+            echo
+            echo "| Role | ARN (mascarado) | Tipo | Service Principals confiáveis |"
+            echo "|---|---|---|---|"
+            printf '%s\n' "${IAM_ROLES_TABLE}"
+            echo
             echo "### Simulação de Política IAM (iam simulate-principal-policy)"
             echo
             echo "| Ação IAM | Decisão |"
@@ -315,6 +436,7 @@ jobs:
             echo "### Decisão Arquitetural Recomendada"
             echo
             printf -- '- Prontidão EKS: %s.\n' "${EKS_VERDICT}"
+            printf -- '- Papéis IAM EKS: %s.\n' "${IAM_ROLES_VERDICT}"
             echo "- Camada de dados AWS (infra/environments/aws-data): requer VPC, Security Group, EBS GP3, EC2 (com LabInstanceProfile) e DynamoDB liberados."
             echo "- Nenhuma credencial, token de sessão ou ID completo de conta foi exposto neste sumário."
           } >> "${GITHUB_STEP_SUMMARY}"

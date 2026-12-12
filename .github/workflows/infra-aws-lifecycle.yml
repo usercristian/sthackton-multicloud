@@ -1,0 +1,353 @@
+name: Infraestrutura AWS (Camada de Dados e EKS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Alvo Terraform independente (aws-data ou aws-eks)"
+        required: true
+        default: "aws-data"
+        type: choice
+        options:
+          - aws-data
+          - aws-eks
+      action:
+        description: "Operação Terraform (plan, apply ou destroy)"
+        required: true
+        default: "plan"
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      confirm_destroy:
+        description: "Digite 'yes' para confirmar destruição (obrigatório quando action=destroy)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infra-lifecycle-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  terraform-aws:
+    name: "AWS Infra (${{ inputs.target }} / ${{ inputs.action }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TARGET_ENV: ${{ inputs.target }}
+      TF_ACTION: ${{ inputs.action }}
+      CONFIRM_DESTROY: ${{ inputs.confirm_destroy }}
+      TF_WORKING_DIR: infra/environments/${{ inputs.target }}
+      TF_STATE_KEY: ${{ inputs.target }}/terraform.tfstate
+      AWS_TF_STATE_BUCKET: ${{ vars.AWS_TF_STATE_BUCKET || '' }}
+    steps:
+      - name: Checkout do código
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Validar confirmação de destroy e entradas obrigatórias
+        id: guard
+        env:
+          VAR_LAB_ROLE_ARN: ${{ vars.AWS_LAB_ROLE_ARN || '' }}
+          VAR_OCI_AUTHORIZED_CIDRS: ${{ vars.OCI_AUTHORIZED_CIDRS || '' }}
+          VAR_VPC_ID: ${{ vars.AWS_DATA_VPC_ID || '' }}
+          VAR_SUBNET_IDS: ${{ vars.AWS_DATA_SUBNET_IDS || '' }}
+          VAR_CLUSTER_ROLE_ARN: ${{ vars.AWS_EKS_CLUSTER_ROLE_ARN || '' }}
+          VAR_NODE_ROLE_ARN: ${{ vars.AWS_EKS_NODE_ROLE_ARN || '' }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          if [[ "${TF_ACTION}" == "destroy" && "${CONFIRM_DESTROY}" != "yes" ]]; then
+            echo "ERRO: Para executar destroy em ${TARGET_ENV}, informe confirm_destroy='yes'." >&2
+            exit 1
+          fi
+
+          if [[ "${TARGET_ENV}" == "aws-data" ]]; then
+            if [[ -z "${VAR_LAB_ROLE_ARN}" || -z "${VAR_OCI_AUTHORIZED_CIDRS}" ]]; then
+              echo "ERRO: Configure as Repository Variables AWS_LAB_ROLE_ARN e OCI_AUTHORIZED_CIDRS (lista JSON) antes de operar aws-data." >&2
+              exit 1
+            fi
+          elif [[ "${TARGET_ENV}" == "aws-eks" ]]; then
+            if [[ -z "${VAR_VPC_ID}" || -z "${VAR_SUBNET_IDS}" || -z "${VAR_CLUSTER_ROLE_ARN}" || -z "${VAR_NODE_ROLE_ARN}" ]]; then
+              echo "ERRO: Configure AWS_DATA_VPC_ID, AWS_DATA_SUBNET_IDS (lista JSON), AWS_EKS_CLUSTER_ROLE_ARN e AWS_EKS_NODE_ROLE_ARN antes de operar aws-eks." >&2
+              exit 1
+            fi
+            if [[ "${VAR_CLUSTER_ROLE_ARN}" == "${VAR_NODE_ROLE_ARN}" ]]; then
+              echo "ERRO: AWS_EKS_CLUSTER_ROLE_ARN e AWS_EKS_NODE_ROLE_ARN devem ser papéis IAM distintos (eks.amazonaws.com vs ec2.amazonaws.com)." >&2
+              exit 1
+            fi
+          fi
+          echo "Pré-validações concluídas para alvo '${TARGET_ENV}' (ação '${TF_ACTION}')."
+
+      - name: Preparar credenciais AWS unificadas
+        id: aws-credentials
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
+      - name: Validar identidade STS e preparar bucket S3 de state remoto
+        id: state-preflight
+        run: |
+          set -euo pipefail
+          set +x
+
+          CALLER_JSON=$(aws sts get-caller-identity --output json)
+          ACCOUNT_ID=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
+          if [[ -z "${ACCOUNT_ID}" ]]; then
+            echo "ERRO: Não foi possível identificar a conta AWS via STS." >&2
+            exit 1
+          fi
+          MASKED_ACCOUNT="****${ACCOUNT_ID: -4}"
+
+          BUCKET_NAME="${AWS_TF_STATE_BUCKET}"
+          if [[ -z "${BUCKET_NAME}" ]]; then
+            ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
+            BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
+          fi
+
+          if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
+            echo "Bucket de state '${BUCKET_NAME}' não encontrado; criando privado e versionado..."
+            if [[ "${AWS_REGION}" == "us-east-1" ]]; then
+              aws s3api create-bucket \
+                --bucket "${BUCKET_NAME}" \
+                --region "${AWS_REGION}" >/dev/null
+            else
+              aws s3api create-bucket \
+                --bucket "${BUCKET_NAME}" \
+                --region "${AWS_REGION}" \
+                --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null
+            fi
+            aws s3api put-public-access-block \
+              --bucket "${BUCKET_NAME}" \
+              --public-access-block-configuration \
+                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            aws s3api put-bucket-versioning \
+              --bucket "${BUCKET_NAME}" \
+              --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption \
+              --bucket "${BUCKET_NAME}" \
+              --server-side-encryption-configuration \
+                '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+            aws s3api put-bucket-tagging \
+              --bucket "${BUCKET_NAME}" \
+              --tagging 'TagSet=[{Key=Project,Value=SolidaryTech},{Key=Environment,Value=Production},{Key=CostCenter,Value=NGO-Core},{Key=ManagedBy,Value=CI-Preflight}]'
+          else
+            echo "Bucket de state '${BUCKET_NAME}' localizado e pronto."
+          fi
+
+          {
+            echo "state_bucket=${BUCKET_NAME}"
+            echo "masked_account=${MASKED_ACCOUNT}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Terraform
+        id: setup-terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Terraform Init e Validate
+        id: init-validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="bucket=${{ steps.state-preflight.outputs.state_bucket }}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true"
+          terraform validate
+
+      - name: Exportar variáveis Terraform explícitas do alvo
+        id: export-tf-vars
+        env:
+          VAR_LAB_ROLE_ARN: ${{ vars.AWS_LAB_ROLE_ARN || '' }}
+          VAR_LAB_INSTANCE_PROFILE_NAME: ${{ vars.AWS_LAB_INSTANCE_PROFILE_NAME || 'LabInstanceProfile' }}
+          VAR_OCI_AUTHORIZED_CIDRS: ${{ vars.OCI_AUTHORIZED_CIDRS || '' }}
+          VAR_OCI_PRIMARY_PG_HOST: ${{ vars.OCI_PRIMARY_PG_HOST || '' }}
+          VAR_REPLICATION_SECRET_ARN: ${{ vars.AWS_REPLICATION_SECRET_ARN || '' }}
+          VAR_VPC_ID: ${{ vars.AWS_DATA_VPC_ID || '' }}
+          VAR_SUBNET_IDS: ${{ vars.AWS_DATA_SUBNET_IDS || '' }}
+          VAR_CLUSTER_ROLE_ARN: ${{ vars.AWS_EKS_CLUSTER_ROLE_ARN || '' }}
+          VAR_NODE_ROLE_ARN: ${{ vars.AWS_EKS_NODE_ROLE_ARN || '' }}
+          VAR_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'solidarytech-eks-primary' }}
+          VAR_K8S_VERSION: ${{ vars.AWS_EKS_KUBERNETES_VERSION || '1.32' }}
+          VAR_NODE_TYPES: ${{ vars.AWS_EKS_NODE_INSTANCE_TYPES || '["t3.medium"]' }}
+          VAR_NODE_DESIRED: ${{ vars.AWS_EKS_NODE_DESIRED_SIZE || '2' }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          {
+            echo "TF_VAR_aws_region=${AWS_REGION}"
+            if [[ "${TARGET_ENV}" == "aws-data" ]]; then
+              echo "TF_VAR_lab_role_arn=${VAR_LAB_ROLE_ARN}"
+              echo "TF_VAR_lab_instance_profile_name=${VAR_LAB_INSTANCE_PROFILE_NAME}"
+              echo "TF_VAR_oci_authorized_cidrs=${VAR_OCI_AUTHORIZED_CIDRS}"
+              if [[ -n "${VAR_OCI_PRIMARY_PG_HOST}" ]]; then
+                echo "TF_VAR_oci_primary_pg_host=${VAR_OCI_PRIMARY_PG_HOST}"
+              fi
+              if [[ -n "${VAR_REPLICATION_SECRET_ARN}" ]]; then
+                echo "TF_VAR_replication_secret_arn=${VAR_REPLICATION_SECRET_ARN}"
+              fi
+            elif [[ "${TARGET_ENV}" == "aws-eks" ]]; then
+              echo "TF_VAR_cluster_name=${VAR_CLUSTER_NAME}"
+              echo "TF_VAR_kubernetes_version=${VAR_K8S_VERSION}"
+              echo "TF_VAR_vpc_id=${VAR_VPC_ID}"
+              echo "TF_VAR_subnet_ids=${VAR_SUBNET_IDS}"
+              echo "TF_VAR_cluster_role_arn=${VAR_CLUSTER_ROLE_ARN}"
+              echo "TF_VAR_node_role_arn=${VAR_NODE_ROLE_ARN}"
+              echo "TF_VAR_node_instance_types=${VAR_NODE_TYPES}"
+              echo "TF_VAR_node_desired_size=${VAR_NODE_DESIRED}"
+            fi
+          } >> "${GITHUB_ENV}"
+
+      - name: Setup Helm para remoção preventiva do Load Balancer do Traefik
+        id: setup-helm
+        if: inputs.target == 'aws-eks' && inputs.action == 'destroy'
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Remover release Traefik antes do destroy do aws-eks
+        id: cleanup-eks-lb
+        if: inputs.target == 'aws-eks' && inputs.action == 'destroy'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          CLUSTER_NAME=$(terraform output -raw cluster_name 2>/dev/null || true)
+          if [[ -z "${CLUSTER_NAME}" ]]; then
+            echo "Nenhum cluster_name encontrado no state; prosseguindo com terraform destroy."
+            exit 0
+          fi
+
+          if aws eks describe-cluster --region "${AWS_REGION}" --name "${CLUSTER_NAME}" >/dev/null 2>&1; then
+            mkdir -p "${HOME}/.kube"
+            chmod 700 "${HOME}/.kube"
+            aws eks update-kubeconfig \
+              --region "${AWS_REGION}" \
+              --name "${CLUSTER_NAME}" \
+              --kubeconfig "${HOME}/.kube/config" >/dev/null
+            chmod 600 "${HOME}/.kube/config"
+            helm uninstall traefik \
+              --namespace traefik \
+              --ignore-not-found \
+              --wait \
+              --timeout 10m || echo "Aviso: não foi possível remover Traefik via Helm; verifique Load Balancers antes de repetir se necessário."
+          else
+            echo "Cluster EKS '${CLUSTER_NAME}' não está acessível na API; prosseguindo com destroy."
+          fi
+
+      - name: Terraform Plan
+        id: plan
+        if: inputs.action == 'plan'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform plan -input=false -out=tfplan
+
+      - name: Terraform Apply
+        id: apply
+        if: inputs.action == 'apply'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform apply -input=false -auto-approve
+          terraform output -json > "${RUNNER_TEMP}/aws-tf-outputs.json"
+
+      - name: Terraform Destroy
+        id: destroy
+        if: inputs.action == 'destroy'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform destroy -input=false -auto-approve
+
+      - name: Publicar resumo consolidado em GITHUB_STEP_SUMMARY
+        id: summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          GUARD_STATUS: ${{ steps.guard.outcome }}
+          CREDS_STATUS: ${{ steps.aws-credentials.outcome }}
+          PREFLIGHT_STATUS: ${{ steps.state-preflight.outcome }}
+          INIT_STATUS: ${{ steps.init-validate.outcome }}
+          PLAN_STATUS: ${{ steps.plan.outcome }}
+          APPLY_STATUS: ${{ steps.apply.outcome }}
+          CLEANUP_LB_STATUS: ${{ steps.cleanup-eks-lb.outcome }}
+          DESTROY_STATUS: ${{ steps.destroy.outcome }}
+          STATE_BUCKET: ${{ steps.state-preflight.outputs.state_bucket }}
+          MASKED_ACCOUNT: ${{ steps.state-preflight.outputs.masked_account }}
+        run: |
+          set -u
+          set +x
+          {
+            echo "## Ciclo de Infraestrutura AWS — ${TARGET_ENV} (${TF_ACTION})"
+            echo
+            echo "| Item | Valor / Status |"
+            echo "|---|---|"
+            printf '| Alvo Terraform | `%s` (`%s`) |\n' "${TARGET_ENV}" "${TF_WORKING_DIR}"
+            printf '| Ação | `%s` |\n' "${TF_ACTION}"
+            printf '| State remoto isolado | `s3://%s/%s` |\n' "${STATE_BUCKET:-não resolvido}" "${TF_STATE_KEY}"
+            printf '| Região / Conta | `%s` / `%s` |\n' "${AWS_REGION}" "${MASKED_ACCOUNT:-não validada}"
+            printf '| Status do job | `%s` |\n' "${JOB_STATUS}"
+            printf '| Pré-validações | `%s` |\n' "${GUARD_STATUS:-ignorado}"
+            printf '| Credenciais AWS_CREDENTIALS | `%s` |\n' "${CREDS_STATUS:-ignorado}"
+            printf '| Preflight S3 State | `%s` |\n' "${PREFLIGHT_STATUS:-ignorado}"
+            printf '| Terraform Init e Validate | `%s` |\n' "${INIT_STATUS:-ignorado}"
+            printf '| Terraform Plan | `%s` |\n' "${PLAN_STATUS:-ignorado}"
+            printf '| Terraform Apply | `%s` |\n' "${APPLY_STATUS:-ignorado}"
+            printf '| Remoção preventiva Traefik LB | `%s` |\n' "${CLEANUP_LB_STATUS:-ignorado}"
+            printf '| Terraform Destroy | `%s` |\n' "${DESTROY_STATUS:-ignorado}"
+            echo
+            if [[ -f "${RUNNER_TEMP}/aws-tf-outputs.json" ]]; then
+              echo "### Outputs não sensíveis provisionados"
+              echo
+              echo '```json'
+              python3 - "${RUNNER_TEMP}/aws-tf-outputs.json" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          raw = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          sanitized = {}
+          for key, meta in raw.items():
+              if meta.get("sensitive"):
+                  sanitized[key] = "<sensitive-omitted>"
+                  continue
+              val = meta.get("value")
+              serialized = json.dumps(val)
+              serialized = re.sub(r"arn:aws:iam::[0-9]{8}([0-9]{4}):", r"arn:aws:iam::****\1:", serialized)
+              serialized = re.sub(r"arn:aws:eks:([^:]+):[0-9]{8}([0-9]{4}):", r"arn:aws:eks:\1:****\2:", serialized)
+              serialized = re.sub(r"arn:aws:dynamodb:([^:]+):[0-9]{8}([0-9]{4}):", r"arn:aws:dynamodb:\1:****\2:", serialized)
+              sanitized[key] = json.loads(serialized)
+          print(json.dumps(sanitized, indent=2))
+          PY
+              echo '```'
+              echo
+            fi
+            echo "Isolamento de estado: destruir aws-eks nunca altera DynamoDB, EC2 da réplica PostgreSQL ou volume EBS de aws-data."
+            echo "Nenhuma credencial, token de sessão ou senha foi exposta neste sumário."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Limpar credenciais temporárias do runner
+        if: always()
+        run: |
+          rm -f -- \
+            "${RUNNER_TEMP}/aws-credentials" \
+            "${RUNNER_TEMP}/aws-tf-outputs.json" \
+            "${HOME}/.kube/config"

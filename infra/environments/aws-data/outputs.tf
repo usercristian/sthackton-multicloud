@@ -14,12 +14,22 @@ output "dynamodb_pitr_enabled" {
 }
 
 output "vpc_id" {
-  description = "ID da VPC AWS da camada de dados"
+  description = "ID da VPC AWS da camada de dados para acoplamento explícito com aws-eks"
   value       = module.postgres_replica.vpc_id
 }
 
+output "public_subnet_ids" {
+  description = "IDs das sub-redes públicas em múltiplas AZs para acoplamento explícito com aws-eks"
+  value       = module.postgres_replica.public_subnet_ids
+}
+
+output "private_subnet_ids" {
+  description = "IDs das sub-redes privadas em múltiplas AZs para acoplamento explícito com workloads internos"
+  value       = module.postgres_replica.private_subnet_ids
+}
+
 output "replica_subnet_id" {
-  description = "ID da sub-rede da réplica PostgreSQL"
+  description = "ID da sub-rede primária da réplica PostgreSQL"
   value       = module.postgres_replica.subnet_id
 }
 
@@ -33,8 +43,13 @@ output "replica_instance_id" {
   value       = module.postgres_replica.instance_id
 }
 
+output "postgres_replica_private_ip" {
+  description = "IP privado oficial da réplica PostgreSQL 15 na VPC AWS"
+  value       = module.postgres_replica.postgres_replica_private_ip
+}
+
 output "replica_private_ip" {
-  description = "IP privado da réplica PostgreSQL 15"
+  description = "Alias do IP privado da réplica PostgreSQL 15"
   value       = module.postgres_replica.private_ip
 }
 

@@ -21,15 +21,33 @@ variable "lab_instance_profile_name" {
 }
 
 variable "vpc_cidr" {
-  description = "Bloco CIDR da VPC AWS da camada de dados"
+  description = "Bloco CIDR da VPC AWS compartilhada entre aws-data e aws-eks"
   type        = string
   default     = "10.20.0.0/16"
 }
 
-variable "subnet_cidr" {
-  description = "Bloco CIDR da sub-rede da réplica PostgreSQL 15 na AWS"
-  type        = string
-  default     = "10.20.1.0/24"
+variable "public_subnet_cidrs" {
+  description = "CIDRs das sub-redes públicas em pelo menos 2 Availability Zones (ex.: us-east-1a e us-east-1b)"
+  type        = list(string)
+  default     = ["10.20.1.0/24", "10.20.2.0/24"]
+}
+
+variable "private_subnet_cidrs" {
+  description = "CIDRs das sub-redes privadas em pelo menos 2 Availability Zones (ex.: us-east-1a e us-east-1b)"
+  type        = list(string)
+  default     = ["10.20.11.0/24", "10.20.12.0/24"]
+}
+
+variable "availability_zones" {
+  description = "Lista opcional de Availability Zones (mínimo 2 quando informada)"
+  type        = list(string)
+  default     = []
+}
+
+variable "eks_allowed_cidrs" {
+  description = "CIDRs adicionais opcionais do EKS autorizados em TCP/5432 na réplica PostgreSQL"
+  type        = list(string)
+  default     = []
 }
 
 variable "oci_authorized_cidrs" {

@@ -4,6 +4,7 @@ locals {
     Environment = "Production"
     CostCenter  = "NGO-Core"
     ManagedBy   = "Terraform-AWS"
+    Layer       = "aws-data"
   }
 }
 
@@ -20,7 +21,10 @@ module "postgres_replica" {
 
   aws_region                = var.aws_region
   vpc_cidr                  = var.vpc_cidr
-  subnet_cidr               = var.subnet_cidr
+  public_subnet_cidrs       = var.public_subnet_cidrs
+  private_subnet_cidrs      = var.private_subnet_cidrs
+  availability_zones        = var.availability_zones
+  eks_allowed_cidrs         = var.eks_allowed_cidrs
   oci_authorized_cidrs      = var.oci_authorized_cidrs
   lab_role_arn              = var.lab_role_arn
   lab_instance_profile_name = var.lab_instance_profile_name
