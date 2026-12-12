@@ -39,53 +39,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
-      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      OCI_CLI_REGION: sa-saopaulo-1
       TARGET_ENV: ${{ inputs.target }}
       TF_ACTION: ${{ inputs.action }}
       CONFIRM_DESTROY: ${{ inputs.confirm_destroy }}
       TF_WORKING_DIR: infra/environments/${{ inputs.target }}
       TF_STATE_KEY: ${{ inputs.target }}/terraform.tfstate
-      AWS_TF_STATE_BUCKET: ${{ vars.AWS_TF_STATE_BUCKET || '' }}
     steps:
       - name: Checkout do código
         id: checkout
         uses: actions/checkout@v4
 
-      - name: Validar confirmação de destroy e entradas obrigatórias
+      - name: Validar confirmação de destroy
         id: guard
-        env:
-          VAR_LAB_ROLE_ARN: ${{ vars.AWS_LAB_ROLE_ARN || '' }}
-          VAR_OCI_AUTHORIZED_CIDRS: ${{ vars.OCI_AUTHORIZED_CIDRS || '' }}
-          VAR_VPC_ID: ${{ vars.AWS_DATA_VPC_ID || '' }}
-          VAR_SUBNET_IDS: ${{ vars.AWS_DATA_SUBNET_IDS || '' }}
-          VAR_CLUSTER_ROLE_ARN: ${{ vars.AWS_EKS_CLUSTER_ROLE_ARN || '' }}
-          VAR_NODE_ROLE_ARN: ${{ vars.AWS_EKS_NODE_ROLE_ARN || '' }}
         run: |
           set -euo pipefail
           set +x
-
           if [[ "${TF_ACTION}" == "destroy" && "${CONFIRM_DESTROY}" != "yes" ]]; then
             echo "ERRO: Para executar destroy em ${TARGET_ENV}, informe confirm_destroy='yes'." >&2
             exit 1
           fi
-
-          if [[ "${TARGET_ENV}" == "aws-data" ]]; then
-            if [[ -z "${VAR_LAB_ROLE_ARN}" || -z "${VAR_OCI_AUTHORIZED_CIDRS}" ]]; then
-              echo "ERRO: Configure as Repository Variables AWS_LAB_ROLE_ARN e OCI_AUTHORIZED_CIDRS (lista JSON) antes de operar aws-data." >&2
-              exit 1
-            fi
-          elif [[ "${TARGET_ENV}" == "aws-eks" ]]; then
-            if [[ -z "${VAR_VPC_ID}" || -z "${VAR_SUBNET_IDS}" || -z "${VAR_CLUSTER_ROLE_ARN}" || -z "${VAR_NODE_ROLE_ARN}" ]]; then
-              echo "ERRO: Configure AWS_DATA_VPC_ID, AWS_DATA_SUBNET_IDS (lista JSON), AWS_EKS_CLUSTER_ROLE_ARN e AWS_EKS_NODE_ROLE_ARN antes de operar aws-eks." >&2
-              exit 1
-            fi
-            if [[ "${VAR_CLUSTER_ROLE_ARN}" == "${VAR_NODE_ROLE_ARN}" ]]; then
-              echo "ERRO: AWS_EKS_CLUSTER_ROLE_ARN e AWS_EKS_NODE_ROLE_ARN devem ser papéis IAM distintos (eks.amazonaws.com vs ec2.amazonaws.com)." >&2
-              exit 1
-            fi
-          fi
-          echo "Pré-validações concluídas para alvo '${TARGET_ENV}' (ação '${TF_ACTION}')."
+          echo "Pré-validação concluída para alvo '${TARGET_ENV}' (ação '${TF_ACTION}')."
 
       - name: Preparar credenciais AWS unificadas
         id: aws-credentials
@@ -96,7 +72,55 @@ jobs:
           set +x
           python3 .github/scripts/prepare-aws-credentials.py
 
-      - name: Validar identidade STS e preparar bucket S3 de state remoto
+      - name: Preparar OCI CLI opcional para autodescoberta do NAT Gateway
+        id: oci-optional-auth
+        if: inputs.target == 'aws-data'
+        env:
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "${OCI_CLI_TENANCY:-}" || -z "${OCI_CLI_USER:-}" || \
+                -z "${OCI_CLI_FINGERPRINT:-}" || -z "${OCI_CLI_KEY_CONTENT:-}" || \
+                -z "${OCI_CLI_COMPARTMENT:-}" ]]; then
+            echo "Secrets OCI ausentes; autodescoberta de oci_authorized_cidrs usará fallback seguro 10.0.0.0/16."
+            exit 0
+          fi
+
+          python3 -m pip install --quiet --disable-pip-version-check oci-cli
+          OCI_DIR="${RUNNER_TEMP}/solidarytech-oci"
+          OCI_KEY_FILE="${OCI_DIR}/oci_api_key.pem"
+          OCI_CONFIG_FILE="${OCI_DIR}/config"
+          mkdir -m 700 -p "${OCI_DIR}"
+          umask 077
+          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" \
+            "${OCI_CLI_FINGERPRINT}" \
+            "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" \
+            "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          {
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_COMPARTMENT=${OCI_CLI_COMPARTMENT}"
+          } >> "${GITHUB_ENV}"
+          unset OCI_CLI_KEY_CONTENT
+          echo "OCI CLI preparada para autodescoberta do NAT Gateway em ${OCI_CLI_REGION}."
+
+      - name: Autodescoberta de contexto AWS e OCI
+        id: discover
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/discover-aws-context.py \
+            --mode "${TARGET_ENV}" \
+            --region "${AWS_REGION}"
+
+      - name: Preparar bucket S3 determinístico de state remoto
         id: state-preflight
         run: |
           set -euo pipefail
@@ -108,13 +132,9 @@ jobs:
             echo "ERRO: Não foi possível identificar a conta AWS via STS." >&2
             exit 1
           fi
-          MASKED_ACCOUNT="****${ACCOUNT_ID: -4}"
-
-          BUCKET_NAME="${AWS_TF_STATE_BUCKET}"
-          if [[ -z "${BUCKET_NAME}" ]]; then
-            ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
-            BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
-          fi
+          ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
+          BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
+          unset ACCOUNT_ID CALLER_JSON
 
           if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
             echo "Bucket de state '${BUCKET_NAME}' não encontrado; criando privado e versionado..."
@@ -146,10 +166,7 @@ jobs:
             echo "Bucket de state '${BUCKET_NAME}' localizado e pronto."
           fi
 
-          {
-            echo "state_bucket=${BUCKET_NAME}"
-            echo "masked_account=${MASKED_ACCOUNT}"
-          } >> "${GITHUB_OUTPUT}"
+          echo "state_bucket=${BUCKET_NAME}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Terraform
         id: setup-terraform
@@ -168,50 +185,6 @@ jobs:
             -backend-config="region=${AWS_REGION}" \
             -backend-config="encrypt=true"
           terraform validate
-
-      - name: Exportar variáveis Terraform explícitas do alvo
-        id: export-tf-vars
-        env:
-          VAR_LAB_ROLE_ARN: ${{ vars.AWS_LAB_ROLE_ARN || '' }}
-          VAR_LAB_INSTANCE_PROFILE_NAME: ${{ vars.AWS_LAB_INSTANCE_PROFILE_NAME || 'LabInstanceProfile' }}
-          VAR_OCI_AUTHORIZED_CIDRS: ${{ vars.OCI_AUTHORIZED_CIDRS || '' }}
-          VAR_OCI_PRIMARY_PG_HOST: ${{ vars.OCI_PRIMARY_PG_HOST || '' }}
-          VAR_REPLICATION_SECRET_ARN: ${{ vars.AWS_REPLICATION_SECRET_ARN || '' }}
-          VAR_VPC_ID: ${{ vars.AWS_DATA_VPC_ID || '' }}
-          VAR_SUBNET_IDS: ${{ vars.AWS_DATA_SUBNET_IDS || '' }}
-          VAR_CLUSTER_ROLE_ARN: ${{ vars.AWS_EKS_CLUSTER_ROLE_ARN || '' }}
-          VAR_NODE_ROLE_ARN: ${{ vars.AWS_EKS_NODE_ROLE_ARN || '' }}
-          VAR_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'solidarytech-eks-primary' }}
-          VAR_K8S_VERSION: ${{ vars.AWS_EKS_KUBERNETES_VERSION || '1.32' }}
-          VAR_NODE_TYPES: ${{ vars.AWS_EKS_NODE_INSTANCE_TYPES || '["t3.medium"]' }}
-          VAR_NODE_DESIRED: ${{ vars.AWS_EKS_NODE_DESIRED_SIZE || '2' }}
-        run: |
-          set -euo pipefail
-          set +x
-
-          {
-            echo "TF_VAR_aws_region=${AWS_REGION}"
-            if [[ "${TARGET_ENV}" == "aws-data" ]]; then
-              echo "TF_VAR_lab_role_arn=${VAR_LAB_ROLE_ARN}"
-              echo "TF_VAR_lab_instance_profile_name=${VAR_LAB_INSTANCE_PROFILE_NAME}"
-              echo "TF_VAR_oci_authorized_cidrs=${VAR_OCI_AUTHORIZED_CIDRS}"
-              if [[ -n "${VAR_OCI_PRIMARY_PG_HOST}" ]]; then
-                echo "TF_VAR_oci_primary_pg_host=${VAR_OCI_PRIMARY_PG_HOST}"
-              fi
-              if [[ -n "${VAR_REPLICATION_SECRET_ARN}" ]]; then
-                echo "TF_VAR_replication_secret_arn=${VAR_REPLICATION_SECRET_ARN}"
-              fi
-            elif [[ "${TARGET_ENV}" == "aws-eks" ]]; then
-              echo "TF_VAR_cluster_name=${VAR_CLUSTER_NAME}"
-              echo "TF_VAR_kubernetes_version=${VAR_K8S_VERSION}"
-              echo "TF_VAR_vpc_id=${VAR_VPC_ID}"
-              echo "TF_VAR_subnet_ids=${VAR_SUBNET_IDS}"
-              echo "TF_VAR_cluster_role_arn=${VAR_CLUSTER_ROLE_ARN}"
-              echo "TF_VAR_node_role_arn=${VAR_NODE_ROLE_ARN}"
-              echo "TF_VAR_node_instance_types=${VAR_NODE_TYPES}"
-              echo "TF_VAR_node_desired_size=${VAR_NODE_DESIRED}"
-            fi
-          } >> "${GITHUB_ENV}"
 
       - name: Setup Helm para remoção preventiva do Load Balancer do Traefik
         id: setup-helm
@@ -283,6 +256,7 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           GUARD_STATUS: ${{ steps.guard.outcome }}
           CREDS_STATUS: ${{ steps.aws-credentials.outcome }}
+          DISCOVER_STATUS: ${{ steps.discover.outcome }}
           PREFLIGHT_STATUS: ${{ steps.state-preflight.outcome }}
           INIT_STATUS: ${{ steps.init-validate.outcome }}
           PLAN_STATUS: ${{ steps.plan.outcome }}
@@ -290,7 +264,12 @@ jobs:
           CLEANUP_LB_STATUS: ${{ steps.cleanup-eks-lb.outcome }}
           DESTROY_STATUS: ${{ steps.destroy.outcome }}
           STATE_BUCKET: ${{ steps.state-preflight.outputs.state_bucket }}
-          MASKED_ACCOUNT: ${{ steps.state-preflight.outputs.masked_account }}
+          MASKED_ACCOUNT: ${{ steps.discover.outputs.masked_account }}
+          DISCOVERED_VPC: ${{ steps.discover.outputs.vpc_id }}
+          DISCOVERED_CLUSTER_ROLE: ${{ steps.discover.outputs.cluster_role_name }}
+          DISCOVERED_NODE_ROLE: ${{ steps.discover.outputs.node_role_name }}
+          OCI_CIDRS_SOURCE: ${{ steps.discover.outputs.oci_authorized_cidrs_source }}
+          OCI_CIDRS: ${{ steps.discover.outputs.oci_authorized_cidrs }}
         run: |
           set -u
           set +x
@@ -304,8 +283,16 @@ jobs:
             printf '| State remoto isolado | `s3://%s/%s` |\n' "${STATE_BUCKET:-não resolvido}" "${TF_STATE_KEY}"
             printf '| Região / Conta | `%s` / `%s` |\n' "${AWS_REGION}" "${MASKED_ACCOUNT:-não validada}"
             printf '| Status do job | `%s` |\n' "${JOB_STATUS}"
-            printf '| Pré-validações | `%s` |\n' "${GUARD_STATUS:-ignorado}"
+            printf '| Pré-validação destroy | `%s` |\n' "${GUARD_STATUS:-ignorado}"
             printf '| Credenciais AWS_CREDENTIALS | `%s` |\n' "${CREDS_STATUS:-ignorado}"
+            printf '| Autodescoberta AWS/OCI | `%s` |\n' "${DISCOVER_STATUS:-ignorado}"
+            if [[ "${TARGET_ENV}" == "aws-data" && -n "${OCI_CIDRS:-}" ]]; then
+              printf '| CIDRs OCI resolvidos | `%s` (origem: `%s`) |\n' "${OCI_CIDRS}" "${OCI_CIDRS_SOURCE:-n/a}"
+            fi
+            if [[ "${TARGET_ENV}" == "aws-eks" && -n "${DISCOVERED_VPC:-}" ]]; then
+              printf '| VPC descoberta | `%s` |\n' "${DISCOVERED_VPC}"
+              printf '| Papéis IAM descobertos | cluster=`%s`; node=`%s` |\n' "${DISCOVERED_CLUSTER_ROLE:-n/a}" "${DISCOVERED_NODE_ROLE:-n/a}"
+            fi
             printf '| Preflight S3 State | `%s` |\n' "${PREFLIGHT_STATUS:-ignorado}"
             printf '| Terraform Init e Validate | `%s` |\n' "${INIT_STATUS:-ignorado}"
             printf '| Terraform Plan | `%s` |\n' "${PLAN_STATUS:-ignorado}"
@@ -341,7 +328,7 @@ jobs:
               echo
             fi
             echo "Isolamento de estado: destruir aws-eks nunca altera DynamoDB, EC2 da réplica PostgreSQL ou volume EBS de aws-data."
-            echo "Nenhuma credencial, token de sessão ou senha foi exposta neste sumário."
+            echo "Nenhuma credencial, token de sessão ou ID completo de conta foi exposto neste sumário."
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Limpar credenciais temporárias do runner
@@ -350,4 +337,6 @@ jobs:
           rm -f -- \
             "${RUNNER_TEMP}/aws-credentials" \
             "${RUNNER_TEMP}/aws-tf-outputs.json" \
+            "${RUNNER_TEMP}/solidarytech-oci/config" \
+            "${RUNNER_TEMP}/solidarytech-oci/oci_api_key.pem" \
             "${HOME}/.kube/config"

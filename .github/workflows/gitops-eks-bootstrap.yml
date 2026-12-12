@@ -17,14 +17,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
-      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
-      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME || 'solidarytech-eks-primary' }}
-      AWS_POSTGRES_REPLICA_HOST: ${{ vars.AWS_POSTGRES_REPLICA_HOST || '' }}
-      AWS_POSTGRES_PORT: ${{ vars.AWS_POSTGRES_PORT || '5432' }}
-      AWS_POSTGRES_USER: ${{ vars.AWS_POSTGRES_USER || 'solidaryadmin' }}
-      GHCR_USERNAME: ${{ vars.GHCR_USERNAME || github.repository_owner }}
-      DD_SITE: ${{ vars.DD_SITE || 'datadoghq.com' }}
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      OCI_CLI_REGION: sa-saopaulo-1
+      AWS_POSTGRES_PORT: "5432"
+      AWS_POSTGRES_USER: solidaryadmin
+      GHCR_USERNAME: ${{ github.repository_owner }}
+      DD_SITE: datadoghq.com
     steps:
       - name: Checkout do código
         id: checkout
@@ -38,6 +37,15 @@ jobs:
           set -euo pipefail
           set +x
           python3 .github/scripts/prepare-aws-credentials.py
+
+      - name: Autodescoberta do cluster EKS e da réplica PostgreSQL 15
+        id: discover
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/discover-aws-context.py \
+            --mode eks-bootstrap \
+            --region "${AWS_REGION}"
 
       - name: Setup kubectl
         id: setup-kubectl
@@ -69,16 +77,6 @@ jobs:
           set -euo pipefail
           set +x
 
-          CLUSTER_JSON=$(aws eks describe-cluster \
-            --region "${AWS_REGION}" \
-            --name "${EKS_CLUSTER_NAME}" \
-            --output json)
-          CLUSTER_STATUS=$(jq -r '.cluster.status // "UNKNOWN"' <<<"${CLUSTER_JSON}")
-          if [[ "${CLUSTER_STATUS}" != "ACTIVE" ]]; then
-            echo "ERRO: Cluster EKS '${EKS_CLUSTER_NAME}' não está ACTIVE (estado: ${CLUSTER_STATUS})." >&2
-            exit 1
-          fi
-
           mkdir -p "${HOME}/.kube"
           chmod 700 "${HOME}/.kube"
           aws eks update-kubeconfig \
@@ -102,10 +100,7 @@ jobs:
 
           kubectl wait --for=condition=Ready nodes --all --timeout=180s
           NODE_COUNT=$(kubectl get nodes --no-headers | wc -l | tr -d '[:space:]')
-          {
-            echo "cluster_status=${CLUSTER_STATUS}"
-            echo "node_count=${NODE_COUNT}"
-          } >> "${GITHUB_OUTPUT}"
+          echo "node_count=${NODE_COUNT}" >> "${GITHUB_OUTPUT}"
           echo "Cluster EKS '${EKS_CLUSTER_NAME}' ativo com ${NODE_COUNT} nó(s) Ready."
 
       - name: Instalar Traefik via Helm (Classic Load Balancer in-tree)
@@ -137,19 +132,30 @@ jobs:
         env:
           GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
           GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AWS_POSTGRES_PASSWORD: ${{ secrets.AWS_POSTGRES_PASSWORD }}
+          POSTGRES_PASSWORD_SECRET: ${{ secrets.POSTGRES_PASSWORD }}
+          AWS_POSTGRES_PASSWORD_SECRET: ${{ secrets.AWS_POSTGRES_PASSWORD }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
         run: |
           set -euo pipefail
           set +x
 
           AWS_CREDS_ENV_FILE=""
+          OCI_TMP_DIR=""
           cleanup() {
             unset GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN
-            unset AWS_POSTGRES_PASSWORD DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
-            unset DD_API_KEY
+            unset POSTGRES_PASSWORD_SECRET AWS_POSTGRES_PASSWORD_SECRET RESOLVED_DB_PASSWORD
+            unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
+            unset OCI_CLI_KEY_CONTENT DD_API_KEY
             if [[ -n "${AWS_CREDS_ENV_FILE}" ]]; then
               rm -f -- "${AWS_CREDS_ENV_FILE}"
+            fi
+            if [[ -n "${OCI_TMP_DIR}" ]]; then
+              rm -rf -- "${OCI_TMP_DIR}"
             fi
           }
           trap cleanup EXIT
@@ -178,17 +184,60 @@ jobs:
           kubectl -n solidarytech patch serviceaccount default \
             -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' >/dev/null
 
-          # 2. solidarytech-db-secret (conexão SSL/TLS obrigatória para PostgreSQL 15 na AWS)
-          if [[ -z "${AWS_POSTGRES_REPLICA_HOST}" ]]; then
-            echo "ERRO: Repository Variable AWS_POSTGRES_REPLICA_HOST não configurada." >&2
+          # 2. solidarytech-db-secret: reutiliza senha PostgreSQL existente
+          # (prioridade: POSTGRES_PASSWORD -> AWS_POSTGRES_PASSWORD -> OCI Vault solidarytech-postgres-password)
+          RESOLVED_DB_PASSWORD=""
+          DB_PASSWORD_SOURCE=""
+          if [[ -n "${POSTGRES_PASSWORD_SECRET:-}" ]]; then
+            RESOLVED_DB_PASSWORD="${POSTGRES_PASSWORD_SECRET}"
+            DB_PASSWORD_SOURCE="GitHub-Secret-POSTGRES_PASSWORD"
+          elif [[ -n "${AWS_POSTGRES_PASSWORD_SECRET:-}" ]]; then
+            RESOLVED_DB_PASSWORD="${AWS_POSTGRES_PASSWORD_SECRET}"
+            DB_PASSWORD_SOURCE="GitHub-Secret-AWS_POSTGRES_PASSWORD"
+          elif [[ -n "${OCI_CLI_TENANCY:-}" && -n "${OCI_CLI_USER:-}" && \
+                  -n "${OCI_CLI_FINGERPRINT:-}" && -n "${OCI_CLI_KEY_CONTENT:-}" && \
+                  -n "${OCI_CLI_COMPARTMENT:-}" ]]; then
+            python3 -m pip install --quiet --disable-pip-version-check oci-cli
+            OCI_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/eks-oci-vault.XXXXXX")
+            chmod 700 "${OCI_TMP_DIR}"
+            umask 077
+            printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_TMP_DIR}/oci_api_key.pem"
+            printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+              "${OCI_CLI_USER}" \
+              "${OCI_CLI_FINGERPRINT}" \
+              "${OCI_CLI_TENANCY}" \
+              "${OCI_CLI_REGION}" \
+              "${OCI_TMP_DIR}/oci_api_key.pem" > "${OCI_TMP_DIR}/config"
+
+            VAULT_ID=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
+              kms management vault list \
+              --compartment-id "${OCI_CLI_COMPARTMENT}" \
+              --all \
+              --query 'data[?"display-name"==`solidarytech-vault-prod` && "lifecycle-state"==`ACTIVE`] | [0].id' \
+              --raw-output)
+            if [[ -n "${VAULT_ID}" && "${VAULT_ID}" != "null" ]]; then
+              ENCODED_PW=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
+                secrets secret-bundle get-secret-bundle-by-name \
+                --vault-id "${VAULT_ID}" \
+                --secret-name "solidarytech-postgres-password" \
+                --stage CURRENT \
+                --query 'data."secret-bundle-content".content' \
+                --raw-output)
+              if [[ -n "${ENCODED_PW}" && "${ENCODED_PW}" != "null" ]]; then
+                RESOLVED_DB_PASSWORD=$(printf '%s' "${ENCODED_PW}" | base64 --decode)
+                printf '::add-mask::%s\n' "${RESOLVED_DB_PASSWORD}"
+                DB_PASSWORD_SOURCE="OCI-Vault-solidarytech-postgres-password"
+              fi
+            fi
+          fi
+
+          if [[ -z "${RESOLVED_DB_PASSWORD}" ]]; then
+            echo "ERRO: Senha PostgreSQL não encontrada (verifique solidarytech-postgres-password no OCI Vault ou configure POSTGRES_PASSWORD / AWS_POSTGRES_PASSWORD)." >&2
             exit 1
           fi
-          if [[ -z "${AWS_POSTGRES_PASSWORD:-}" ]]; then
-            echo "ERRO: GitHub Secret AWS_POSTGRES_PASSWORD não configurado." >&2
-            exit 1
-          fi
-          DB_PASSWORD_URLENCODED=$(AWS_POSTGRES_PASSWORD="${AWS_POSTGRES_PASSWORD}" python3 -c \
-            'import os; from urllib.parse import quote; print(quote(os.environ["AWS_POSTGRES_PASSWORD"], safe=""))')
+
+          DB_PASSWORD_URLENCODED=$(RESOLVED_DB_PASSWORD="${RESOLVED_DB_PASSWORD}" python3 -c \
+            'import os; from urllib.parse import quote; print(quote(os.environ["RESOLVED_DB_PASSWORD"], safe=""))')
           NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${AWS_POSTGRES_REPLICA_HOST}:${AWS_POSTGRES_PORT}/ngos?sslmode=require"
           DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${AWS_POSTGRES_REPLICA_HOST}:${AWS_POSTGRES_PORT}/donations?sslmode=require"
 
@@ -197,7 +246,7 @@ jobs:
             --from-literal="POSTGRES_HOST=${AWS_POSTGRES_REPLICA_HOST}" \
             --from-literal="POSTGRES_PORT=${AWS_POSTGRES_PORT}" \
             --from-literal="POSTGRES_USER=${AWS_POSTGRES_USER}" \
-            --from-literal="POSTGRES_PASSWORD=${AWS_POSTGRES_PASSWORD}" \
+            --from-literal="POSTGRES_PASSWORD=${RESOLVED_DB_PASSWORD}" \
             --from-literal="NGO_DATABASE_URL=${NGO_DATABASE_URL}" \
             --from-literal="DONATION_DATABASE_URL=${DONATION_DATABASE_URL}" \
             --dry-run=client \
@@ -234,6 +283,7 @@ jobs:
 
           {
             echo "ghcr_token_source=${GHCR_TOKEN_SOURCE}"
+            echo "db_password_source=${DB_PASSWORD_SOURCE}"
             echo "dd_secret_status=${DD_SECRET_STATUS}"
           } >> "${GITHUB_OUTPUT}"
           echo "Secrets sincronizados com sucesso no namespace solidarytech."
@@ -254,11 +304,16 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-          CLUSTER_STATUS: ${{ steps.eks-access.outputs.cluster_status }}
+          MASKED_ACCOUNT: ${{ steps.discover.outputs.masked_account }}
+          DISCOVERED_CLUSTER: ${{ steps.discover.outputs.cluster_name }}
+          CLUSTER_STATUS: ${{ steps.discover.outputs.cluster_status }}
+          DISCOVERED_PG_HOST: ${{ steps.discover.outputs.postgres_replica_host }}
+          DISCOVERED_PG_INSTANCE: ${{ steps.discover.outputs.postgres_replica_instance_id }}
           NODE_COUNT: ${{ steps.eks-access.outputs.node_count }}
           TRAEFIK_STATUS: ${{ steps.install-traefik.outcome }}
           SECRETS_STATUS: ${{ steps.sync-secrets.outcome }}
           GHCR_SOURCE: ${{ steps.sync-secrets.outputs.ghcr_token_source }}
+          DB_PW_SOURCE: ${{ steps.sync-secrets.outputs.db_password_source }}
           DD_STATUS: ${{ steps.sync-secrets.outputs.dd_secret_status }}
           OVERLAY_STATUS: ${{ steps.apply-overlay.outcome }}
         run: |
@@ -280,11 +335,13 @@ jobs:
             echo
             echo "| Item | Status / Detalhes |"
             echo "|---|---|"
-            printf '| Cluster EKS | `%s` (`%s`, `%s` nó(s)) |\n' "${EKS_CLUSTER_NAME}" "${CLUSTER_STATUS:-não validado}" "${NODE_COUNT:-0}"
-            printf '| Região AWS | `%s` |\n' "${AWS_REGION}"
+            printf '| Região / Conta | `%s` / `%s` |\n' "${AWS_REGION}" "${MASKED_ACCOUNT:-não validada}"
+            printf '| Cluster EKS descoberto | `%s` (`%s`, `%s` nó(s)) |\n' "${DISCOVERED_CLUSTER:-não localizado}" "${CLUSTER_STATUS:-n/a}" "${NODE_COUNT:-0}"
+            printf '| Réplica PostgreSQL 15 descoberta | `%s` (`%s`) |\n' "${DISCOVERED_PG_INSTANCE:-não localizada}" "${DISCOVERED_PG_HOST:-n/a}"
             printf '| Traefik Ingress (Classic LB in-tree) | `%s` |\n' "${TRAEFIK_STATUS:-ignorado}"
             printf '| Endpoint Traefik | `%s` |\n' "${LB_ENDPOINT}"
-            printf '| Secrets namespace solidarytech | `%s` (GHCR: `%s`; Datadog: %s) |\n' "${SECRETS_STATUS:-ignorado}" "${GHCR_SOURCE:-n/a}" "${DD_STATUS:-n/a}"
+            printf '| Secrets namespace solidarytech | `%s` (GHCR: `%s`; DB: `%s`; Datadog: %s) |\n' \
+              "${SECRETS_STATUS:-ignorado}" "${GHCR_SOURCE:-n/a}" "${DB_PW_SOURCE:-n/a}" "${DD_STATUS:-n/a}"
             printf '| Overlay `k8s/overlays/aws-primary` | `%s` |\n' "${OVERLAY_STATUS:-ignorado}"
             printf '| Status final do job | `%s` |\n' "${JOB_STATUS}"
             echo
@@ -298,7 +355,7 @@ jobs:
               echo '```'
             fi
             echo
-            echo "Nenhuma credencial, token ou senha foi exposta neste sumário."
+            echo "Nenhuma credencial, token, senha ou ID completo de conta foi exposto neste sumário."
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Limpar credenciais temporárias do runner

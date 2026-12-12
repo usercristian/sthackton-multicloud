@@ -63,16 +63,18 @@ flowchart TB
 
 ## 4. Runbook de Operação, Failover e Failback
 
-### 4.1 Pré-verificação e provisionamento AWS
+### 4.1 Pré-verificação e provisionamento AWS (sem Repository Variables manuais)
 
-1. Renove a sessão no AWS Academy Learner Lab e atualize o GitHub Secret `AWS_CREDENTIALS`.
+Nenhuma Repository Variable manual precisa ser cadastrada para operar a infraestrutura AWS. O script `.github/scripts/discover-aws-context.py` descobre automaticamente conta STS, `LabRole`, `LabInstanceProfile`, VPC, sub-redes multi-AZ, papéis IAM distintos para EKS, instância EC2 da réplica PostgreSQL 15, cluster EKS e IP público do NAT Gateway da OCI (com fallback seguro `10.0.0.0/16` quando a OCI estiver inativa):
+
+1. Renove a sessão no AWS Academy Learner Lab e atualize o GitHub Secret `AWS_CREDENTIALS` com o bloco `[default]` completo.
 2. Execute `.github/workflows/aws-academy-preflight.yml` (disparo direto, sem formulário) e verifique no Summary:
    - Validade STS e presença de `LabRole` / `LabInstanceProfile`.
    - Diagnóstico `AssumeRolePolicyDocument` confirmando disponibilidade de dois papéis distintos (`eks.amazonaws.com` e `ec2.amazonaws.com`).
    - Sondagens `--dry-run` e `describe-*` para VPC, Security Group, EBS GP3, EC2, DynamoDB e EKS.
-3. Execute `.github/workflows/infra-aws-lifecycle.yml` com `target=aws-data`, `action=plan` e depois `action=apply`. Registre os outputs `vpc_id`, `public_subnet_ids` e `postgres_replica_private_ip` nas Repository Variables (`AWS_DATA_VPC_ID`, `AWS_DATA_SUBNET_IDS`, `AWS_POSTGRES_REPLICA_HOST`).
-4. Execute `.github/workflows/infra-aws-lifecycle.yml` com `target=aws-eks`, `action=plan` e depois `action=apply`.
-5. Execute `.github/workflows/gitops-eks-bootstrap.yml` para instalar Traefik (Classic LB), criar os Secrets (`ghcr-secret`, `solidarytech-db-secret`, `solidarytech-aws-credentials`, `datadog-secret`) e aplicar `k8s/overlays/aws-primary`.
+3. Execute `.github/workflows/infra-aws-lifecycle.yml` com `target=aws-data`, `action=plan` e depois `action=apply`. O workflow resolve automaticamente `TF_VAR_lab_role_arn`, `TF_VAR_lab_instance_profile_name`, o bucket S3 determinístico de state e `TF_VAR_oci_authorized_cidrs` (via NAT Gateway da OCI quando ativo ou fallback `["10.0.0.0/16"]`).
+4. Execute `.github/workflows/infra-aws-lifecycle.yml` com `target=aws-eks`, `action=plan` e depois `action=apply`. O workflow descobre automaticamente `TF_VAR_vpc_id`, `TF_VAR_subnet_ids`, `TF_VAR_cluster_role_arn` e `TF_VAR_node_role_arn` (falhando com diagnóstico claro antes do Terraform caso o Learner Lab não possua dois papéis distintos).
+5. Execute `.github/workflows/gitops-eks-bootstrap.yml` (disparo direto). O workflow descobre automaticamente o cluster EKS e o IP privado da EC2 réplica PostgreSQL 15, reutiliza a senha PostgreSQL já existente no repositório (`POSTGRES_PASSWORD`, `AWS_POSTGRES_PASSWORD` ou `solidarytech-postgres-password` no OCI Vault), instala Traefik (Classic LB in-tree), cria os Secrets (`ghcr-secret`, `solidarytech-db-secret`, `solidarytech-aws-credentials`, `datadog-secret`) e aplica `k8s/overlays/aws-primary`.
 
 ### 4.2 Promoção controlada da réplica PostgreSQL 15 na AWS (em falha da OCI)
 
