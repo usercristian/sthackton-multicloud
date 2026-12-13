@@ -2,6 +2,7 @@
 """Autodescoberta de contexto AWS e OCI para workflows Terraform e EKS."""
 
 import argparse
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
@@ -322,8 +323,93 @@ def discover_eks_iam_roles(runner=run_cli_json) -> dict[str, str]:
     }
 
 
-def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str]:
-    """Localiza a instância EC2 da réplica PostgreSQL 15 tagged com Project=SolidaryTech (inclusive stopped)."""
+POSTGRES_REPLICA_STATE_PRIORITY = {
+    "running": 0,
+    "pending": 1,
+    "stopping": 2,
+    "stopped": 3,
+}
+
+
+def _parse_launch_time(value) -> datetime:
+    """Converte LaunchTime ISO-8601 da EC2 em datetime UTC para ordenação determinística."""
+    raw = str(value or "").strip()
+    if not raw:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _validate_private_ip_in_active_vpc(
+    region: str,
+    vpc_id: str,
+    private_ip: ipaddress.IPv4Address,
+    runner=run_cli_json,
+) -> None:
+    """Valida que a VPC está ativa (available) e que o IP privado pertence aos seus CIDRs."""
+    vpc_resp = runner(
+        [
+            "aws",
+            "ec2",
+            "describe-vpcs",
+            "--region",
+            region,
+            "--vpc-ids",
+            vpc_id,
+            "--output",
+            "json",
+        ]
+    )
+    vpcs = (vpc_resp or {}).get("Vpcs") or []
+    if not vpcs:
+        raise DiscoveryError(
+            f"VPC '{vpc_id}' associada à réplica PostgreSQL não foi encontrada em {region}."
+        )
+    vpc = vpcs[0]
+    vpc_state = str(vpc.get("State", "") or "").strip()
+    if vpc_state and vpc_state != "available":
+        raise DiscoveryError(
+            f"VPC '{vpc_id}' da réplica PostgreSQL não está ativa (estado atual: {vpc_state})."
+        )
+    cidrs: list[str] = []
+    primary_cidr = str(vpc.get("CidrBlock", "") or "").strip()
+    if primary_cidr:
+        cidrs.append(primary_cidr)
+    for assoc in vpc.get("CidrBlockAssociationSet") or []:
+        if not isinstance(assoc, dict):
+            continue
+        assoc_state = str((assoc.get("CidrBlockState") or {}).get("State", "") or "").strip()
+        assoc_cidr = str(assoc.get("CidrBlock", "") or "").strip()
+        if assoc_cidr and assoc_state in ("", "associated"):
+            cidrs.append(assoc_cidr)
+    networks = []
+    for cidr in cidrs:
+        try:
+            networks.append(ipaddress.IPv4Network(cidr, strict=False))
+        except ValueError:
+            continue
+    if not networks:
+        raise DiscoveryError(
+            f"VPC '{vpc_id}' não retornou blocos CIDR IPv4 válidos para validação do PrivateIpAddress."
+        )
+    if not any(private_ip in network for network in networks):
+        raise DiscoveryError(
+            f"PrivateIpAddress '{private_ip}' da réplica PostgreSQL não pertence aos CIDRs ativos da VPC '{vpc_id}'."
+        )
+
+
+def discover_postgres_replica(
+    region: str,
+    runner=run_cli_json,
+    expected_vpc_id: str = "",
+) -> dict[str, str]:
+    """Localiza a instância EC2 mais recente da réplica PostgreSQL 15 priorizando estado running."""
     resp = runner(
         [
             "aws",
@@ -341,6 +427,9 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
     instances = []
     for reservation in (resp or {}).get("Reservations") or []:
         for inst in reservation.get("Instances") or []:
+            state_name = str((inst.get("State") or {}).get("Name", "") or "running").strip().lower()
+            if state_name not in POSTGRES_REPLICA_STATE_PRIORITY:
+                continue
             tags = _tags_to_dict(inst.get("Tags"))
             if (
                 tags.get("Role") == "PostgreSQL-15-Logical-Replica"
@@ -350,14 +439,36 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
 
     if not instances:
         raise DiscoveryError(
-            f"Nenhuma instância EC2 (running ou stopped) da réplica PostgreSQL 15 encontrada em {region} "
+            f"Nenhuma instância EC2 ativa (running ou stopped) da réplica PostgreSQL 15 encontrada em {region} "
             f"(Project={DEFAULT_PROJECT_TAG}). Execute aws-data antes do bootstrap EKS."
         )
-    if len(instances) > 1:
-        raise DiscoveryError(
-            f"Encontradas {len(instances)} instâncias EC2 candidatas da réplica PostgreSQL; "
-            "resolva a duplicidade antes do bootstrap."
+
+    if expected_vpc_id:
+        with_vpc = [inst for inst in instances if str(inst.get("VpcId", "") or "").strip()]
+        if with_vpc:
+            in_expected_vpc = [
+                inst for inst in with_vpc if str(inst.get("VpcId", "") or "").strip() == expected_vpc_id
+            ]
+            if not in_expected_vpc:
+                raise DiscoveryError(
+                    f"Nenhuma instância EC2 da réplica PostgreSQL encontrada na VPC ativa '{expected_vpc_id}'."
+                )
+            instances = in_expected_vpc
+
+    # Ordenação determinística: prioriza estado running e, em seguida, LaunchTime mais recente.
+    instances.sort(
+        key=lambda item: (
+            _parse_launch_time(item.get("LaunchTime")),
+            str(item.get("InstanceId", "")),
+        ),
+        reverse=True,
+    )
+    instances.sort(
+        key=lambda item: POSTGRES_REPLICA_STATE_PRIORITY.get(
+            str((item.get("State") or {}).get("Name", "") or "running").strip().lower(),
+            99,
         )
+    )
 
     inst = instances[0]
     private_ip = str(inst.get("PrivateIpAddress", "")).strip()
@@ -374,6 +485,16 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
             f"PrivateIpAddress retornado pela réplica PostgreSQL não pertence a faixa privada: '{private_ip}'."
         )
 
+    vpc_id = str(inst.get("VpcId", "") or "").strip()
+    validation_vpc_id = vpc_id or expected_vpc_id
+    if validation_vpc_id:
+        _validate_private_ip_in_active_vpc(
+            region,
+            validation_vpc_id,
+            parsed_private_ip,
+            runner=runner,
+        )
+
     state_name = str((inst.get("State") or {}).get("Name", "") or "running").strip()
     sgs = inst.get("SecurityGroups") or []
     sg_id = str((sgs[0] or {}).get("GroupId", "")).strip() if sgs and isinstance(sgs[0], dict) else ""
@@ -383,7 +504,7 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
         "private_ip": private_ip,
         "public_ip": str(inst.get("PublicIpAddress", "") or ""),
         "state": state_name,
-        "vpc_id": str(inst.get("VpcId", "") or ""),
+        "vpc_id": vpc_id,
         "security_group_id": sg_id,
     }
 
@@ -431,10 +552,14 @@ def discover_eks_cluster(region: str, runner=run_cli_json) -> dict[str, str]:
             f"Cluster EKS '{cluster.get('name')}' não está ACTIVE (estado atual: {status})."
         )
 
+    resources_vpc = cluster.get("resourcesVpcConfig") or {}
+    cluster_vpc_id = str(resources_vpc.get("vpcId", "") or "").strip()
+
     return {
         "cluster_name": str(cluster["name"]),
         "cluster_endpoint": str(cluster.get("endpoint", "")),
         "cluster_status": status,
+        "vpc_id": cluster_vpc_id,
     }
 
 
@@ -575,7 +700,11 @@ def run_discovery(
 
     elif mode == "eks-bootstrap":
         cluster = discover_eks_cluster(region, runner=runner)
-        replica = discover_postgres_replica(region, runner=runner)
+        replica = discover_postgres_replica(
+            region,
+            runner=runner,
+            expected_vpc_id=cluster.get("vpc_id", ""),
+        )
 
         env_vars["EKS_CLUSTER_NAME"] = cluster["cluster_name"]
         env_vars["AWS_POSTGRES_REPLICA_PRIVATE_IP"] = replica["private_ip"]

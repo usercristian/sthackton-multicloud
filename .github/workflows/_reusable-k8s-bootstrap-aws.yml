@@ -776,7 +776,30 @@ jobs:
             --wait \
             --timeout 5m
 
-      - name: Sincronizar Secrets no namespace solidarytech
+      - name: Validar manifestos GHCR (com fallback para última tag sha-*)
+        id: validate-ghcr
+        env:
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          GHCR_PULL_TOKEN="${GHCR_READ_TOKEN:-${GHCR_FALLBACK_TOKEN:-}}"
+          export GHCR_PULL_TOKEN
+          trap 'unset GHCR_PULL_TOKEN GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN' EXIT
+          python3 .github/scripts/resolve-ghcr-images.py \
+            --kustomization k8s/overlays/aws-primary/kustomization.yaml \
+            --username "${GHCR_USERNAME}" \
+            --update-kustomization \
+            --output-json "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json"
+
+      - name: Aplicar overlay k8s/overlays/aws-primary (sync inicial GitOps/Kustomize)
+        id: apply-overlay
+        run: |
+          set -euo pipefail
+          kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone | kubectl apply -f -
+
+      - name: Sincronizar Secrets no namespace solidarytech (pós-sync Kustomize)
         id: sync-secrets
         env:
           GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
@@ -849,8 +872,8 @@ jobs:
 
           DB_PASSWORD_URLENCODED=$(RESOLVED_DB_PASSWORD="${RESOLVED_DB_PASSWORD}" python3 -c \
             'import os; from urllib.parse import quote; print(quote(os.environ["RESOLVED_DB_PASSWORD"], safe=""))')
-          NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/ngos?sslmode=require"
-          DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/donations?sslmode=require"
+          NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/ngos?sslmode=require&connect_timeout=10"
+          DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/donations?sslmode=require&connect_timeout=10"
 
           kubectl create secret generic solidarytech-db-secret \
             --namespace solidarytech \
@@ -913,23 +936,6 @@ jobs:
             exit 1
           fi
           echo "Arquivo temporário da senha PostgreSQL removido."
-
-      - name: Validar manifestos GHCR (com fallback para última tag sha-*)
-        id: validate-ghcr
-        env:
-          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
-          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          set +x
-          GHCR_PULL_TOKEN="${GHCR_READ_TOKEN:-${GHCR_FALLBACK_TOKEN:-}}"
-          export GHCR_PULL_TOKEN
-          trap 'unset GHCR_PULL_TOKEN GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN' EXIT
-          python3 .github/scripts/resolve-ghcr-images.py \
-            --kustomization k8s/overlays/aws-primary/kustomization.yaml \
-            --username "${GHCR_USERNAME}" \
-            --update-kustomization \
-            --output-json "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json"
 
       - name: Validar conectividade TCP e SSL/TLS do EKS até a réplica PostgreSQL 15
         id: probe-postgres-port
@@ -1035,11 +1041,11 @@ jobs:
           fi
           echo "Conectividade TCP/${AWS_POSTGRES_PORT} (timeout 3s), SSL/TLS e autenticação PostgreSQL confirmadas contra o IP privado ${PG_PRIVATE_IP} para ngos e donations."
 
-      - name: Aplicar overlay k8s/overlays/aws-primary e aguardar rollouts
-        id: apply-overlay
+      - name: Reiniciar deployments PostgreSQL e aguardar rollouts no EKS
+        id: rollout-workloads
         run: |
           set -euo pipefail
-          kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone | kubectl apply -f -
+          kubectl -n solidarytech rollout restart deployment/ngo-service deployment/donation-service
           for deploy in ngo-service donation-service volunteer-service otel-collector; do
             if ! kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s; then
               echo "ERRO: Rollout de deployment/${deploy} no EKS excedeu o tempo limite (300s)." >&2

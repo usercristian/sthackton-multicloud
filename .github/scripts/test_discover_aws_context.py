@@ -478,6 +478,16 @@ class DiscoverAwsContextTests(unittest.TestCase):
                         }
                     ]
                 }
+            if cmd[:3] == ["aws", "ec2", "describe-vpcs"]:
+                return {
+                    "Vpcs": [
+                        {
+                            "VpcId": "vpc-0data123",
+                            "State": "available",
+                            "CidrBlock": "10.20.0.0/16",
+                        }
+                    ]
+                }
             raise AssertionError(f"Comando inesperado: {cmd}")
 
         env_vars, outputs, logs = discover.run_discovery(
@@ -491,6 +501,151 @@ class DiscoverAwsContextTests(unittest.TestCase):
         self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_VPC_ID"], "vpc-0data123")
         self.assertEqual(outputs["postgres_replica_state"], "stopped")
         self.assertTrue(all(self.ACCOUNT_ID not in line for line in logs))
+
+    def test_discover_postgres_replica_prioritizes_newest_running_in_active_vpc(self):
+        def fake_runner(cmd, *, allow_failure=False):
+            if cmd[:3] == ["aws", "sts", "get-caller-identity"]:
+                return self._sts_response()
+            if cmd[:3] == ["aws", "iam", "get-role"]:
+                return None
+            if cmd[:3] == ["aws", "eks", "list-clusters"]:
+                return {"clusters": ["solidarytech-eks-primary"]}
+            if cmd[:3] == ["aws", "eks", "describe-cluster"]:
+                return {
+                    "cluster": {
+                        "name": "solidarytech-eks-primary",
+                        "status": "ACTIVE",
+                        "endpoint": "https://example.eks.us-east-1.amazonaws.com",
+                        "resourcesVpcConfig": {"vpcId": "vpc-0active999"},
+                        "tags": {"Project": "SolidaryTech"},
+                    }
+                }
+            if cmd[:3] == ["aws", "ec2", "describe-instances"]:
+                return {
+                    "Reservations": [
+                        {
+                            "Instances": [
+                                {
+                                    "InstanceId": "i-0terminatedold",
+                                    "State": {"Name": "terminated"},
+                                    "LaunchTime": "2026-12-13T21:00:00+00:00",
+                                    "PrivateIpAddress": "10.20.1.99",
+                                    "VpcId": "vpc-0active999",
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Role", "Value": "PostgreSQL-15-Logical-Replica"},
+                                    ],
+                                },
+                                {
+                                    "InstanceId": "i-0stoppednewer",
+                                    "State": {"Name": "stopped"},
+                                    "LaunchTime": "2026-12-13T20:30:00+00:00",
+                                    "PrivateIpAddress": "10.20.1.88",
+                                    "VpcId": "vpc-0active999",
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Role", "Value": "PostgreSQL-15-Logical-Replica"},
+                                    ],
+                                },
+                                {
+                                    "InstanceId": "i-0runningold",
+                                    "State": {"Name": "running"},
+                                    "LaunchTime": "2026-12-12T10:00:00Z",
+                                    "PrivateIpAddress": "10.20.1.10",
+                                    "VpcId": "vpc-0active999",
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Role", "Value": "PostgreSQL-15-Logical-Replica"},
+                                    ],
+                                },
+                                {
+                                    "InstanceId": "i-0runningnewest",
+                                    "State": {"Name": "running"},
+                                    "LaunchTime": "2026-12-13T19:45:00Z",
+                                    "PrivateIpAddress": "10.20.1.55",
+                                    "VpcId": "vpc-0active999",
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Role", "Value": "PostgreSQL-15-Logical-Replica"},
+                                    ],
+                                },
+                                {
+                                    "InstanceId": "i-0runningothervpc",
+                                    "State": {"Name": "running"},
+                                    "LaunchTime": "2026-12-13T22:00:00Z",
+                                    "PrivateIpAddress": "10.99.1.55",
+                                    "VpcId": "vpc-0stale000",
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Role", "Value": "PostgreSQL-15-Logical-Replica"},
+                                    ],
+                                },
+                            ]
+                        }
+                    ]
+                }
+            if cmd[:3] == ["aws", "ec2", "describe-vpcs"]:
+                return {
+                    "Vpcs": [
+                        {
+                            "VpcId": "vpc-0active999",
+                            "State": "available",
+                            "CidrBlock": "10.20.0.0/16",
+                        }
+                    ]
+                }
+            raise AssertionError(f"Comando inesperado: {cmd}")
+
+        env_vars, outputs, _ = discover.run_discovery(
+            mode="eks-bootstrap",
+            region="us-east-1",
+            runner=fake_runner,
+        )
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_INSTANCE_ID"], "i-0runningnewest")
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_PRIVATE_IP"], "10.20.1.55")
+        self.assertEqual(outputs["postgres_replica_private_ip"], "10.20.1.55")
+
+    def test_discover_postgres_replica_rejects_ip_outside_active_vpc_cidr(self):
+        def fake_runner(cmd, *, allow_failure=False):
+            if cmd[:3] == ["aws", "ec2", "describe-instances"]:
+                return {
+                    "Reservations": [
+                        {
+                            "Instances": [
+                                {
+                                    "InstanceId": "i-0badip001",
+                                    "State": {"Name": "running"},
+                                    "LaunchTime": "2026-12-13T19:45:00Z",
+                                    "PrivateIpAddress": "10.99.5.12",
+                                    "VpcId": "vpc-0active999",
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Role", "Value": "PostgreSQL-15-Logical-Replica"},
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            if cmd[:3] == ["aws", "ec2", "describe-vpcs"]:
+                return {
+                    "Vpcs": [
+                        {
+                            "VpcId": "vpc-0active999",
+                            "State": "available",
+                            "CidrBlock": "10.20.0.0/16",
+                        }
+                    ]
+                }
+            raise AssertionError(f"Comando inesperado: {cmd}")
+
+        with self.assertRaises(discover.DiscoveryError) as ctx:
+            discover.discover_postgres_replica(
+                "us-east-1",
+                runner=fake_runner,
+                expected_vpc_id="vpc-0active999",
+            )
+        self.assertIn("não pertence aos CIDRs ativos", str(ctx.exception))
 
 
 if __name__ == "__main__":
