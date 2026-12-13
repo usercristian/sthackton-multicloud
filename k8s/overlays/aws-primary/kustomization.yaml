@@ -12,7 +12,8 @@ images:
     newTag: sha-cb05a6160791906ec002a5205a2f16f92b5a8c4d
   - name: ghcr.io/usercristian/sthackton-multicloud/donation-service
     newName: ghcr.io/usercristian/sthackton-multicloud/donation-service
-    newTag: sha-cb05a6160791906ec002a5205a2f16f92b5a8c4d
+    newTag: sha-2fe65e89dd3ea46d375ba924449fad2e5d08ed8d
+    digest: sha256:cb11d630fde02b1e3713b96f740686f246644af242156bb469e8eef6b9b70c31
   - name: ghcr.io/usercristian/sthackton-multicloud/volunteer-service
     newName: ghcr.io/usercristian/sthackton-multicloud/volunteer-service
     newTag: sha-cb05a6160791906ec002a5205a2f16f92b5a8c4d
