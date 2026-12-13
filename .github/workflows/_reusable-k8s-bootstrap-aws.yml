@@ -526,7 +526,7 @@ jobs:
             --update-kustomization \
             --output-json "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json"
 
-      - name: Validar conectividade TCP/5432 do EKS até a réplica PostgreSQL 15
+      - name: Validar conectividade TCP e SSL/TLS do EKS até a réplica PostgreSQL 15
         id: probe-postgres-port
         run: |
           set -euo pipefail
@@ -537,12 +537,19 @@ jobs:
               --image=docker.io/library/busybox:1.36 \
               --command -- nc -z -w 5 "${AWS_POSTGRES_REPLICA_HOST}" "${AWS_POSTGRES_PORT}" >/dev/null 2>&1
           }
-          if check_pg_port; then
-            echo "Conectividade TCP/${AWS_POSTGRES_PORT} confirmada entre EKS e réplica PostgreSQL (${AWS_POSTGRES_REPLICA_HOST})."
+          check_pg_ready() {
+            kubectl -n solidarytech run "pg-ready-check-${GITHUB_RUN_ID}-$RANDOM" \
+              --rm -i --restart=Never \
+              --image=docker.io/library/postgres:15-alpine \
+              --command -- env PGSSLMODE=require pg_isready \
+                -h "${AWS_POSTGRES_REPLICA_HOST}" -p "${AWS_POSTGRES_PORT}" -t 5 >/dev/null 2>&1
+          }
+          if check_pg_port && check_pg_ready; then
+            echo "Conectividade TCP/${AWS_POSTGRES_PORT} e resposta PostgreSQL com SSL/TLS confirmadas a partir do EKS."
             exit 0
           fi
 
-          echo "Aviso: Porta ${AWS_POSTGRES_PORT} inacessível em ${AWS_POSTGRES_REPLICA_HOST}; tentando recuperação automática da réplica PostgreSQL..."
+          echo "Aviso: Porta TCP/${AWS_POSTGRES_PORT} ou resposta PostgreSQL SSL/TLS indisponível em ${AWS_POSTGRES_REPLICA_HOST}; tentando recuperação automática da réplica..."
           SSM_PING=$(aws ssm describe-instance-information \
             --region "${AWS_REGION}" \
             --filters "Key=InstanceIds,Values=${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
@@ -572,13 +579,13 @@ jobs:
           fi
 
           for attempt in $(seq 1 6); do
-            if check_pg_port; then
-              echo "Conectividade TCP/${AWS_POSTGRES_PORT} restaurada após recuperação (tentativa ${attempt}/6)."
+            if check_pg_port && check_pg_ready; then
+              echo "Conectividade TCP/${AWS_POSTGRES_PORT} e resposta PostgreSQL SSL/TLS restauradas após recuperação (tentativa ${attempt}/6)."
               exit 0
             fi
             sleep 10
           done
-          echo "ERRO: Porta ${AWS_POSTGRES_PORT} da réplica PostgreSQL (${AWS_POSTGRES_REPLICA_HOST}) permanece inacessível a partir do EKS." >&2
+          echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} ou resposta PostgreSQL SSL/TLS da réplica (${AWS_POSTGRES_REPLICA_HOST}) permanece indisponível a partir do EKS." >&2
           exit 1
 
       - name: Aplicar overlay k8s/overlays/aws-primary e aguardar rollouts
