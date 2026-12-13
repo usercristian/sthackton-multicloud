@@ -314,7 +314,12 @@ jobs:
 
           key_dir = shlex.quote(sys.argv[2])
           cleanup_unit = shlex.quote(sys.argv[3])
+<<<<<<< HEAD
           script = """set -euo pipefail
+=======
+          script = """#!/usr/bin/env bash
+          set -euo pipefail
+>>>>>>> 9f5a35c (fix)
           set +x
           KEY_DIR=__KEY_DIR__
           CLEANUP_UNIT=__CLEANUP_UNIT__
@@ -369,7 +374,12 @@ jobs:
           key_dir = shlex.quote(sys.argv[2])
           cleanup_unit = shlex.quote(sys.argv[3])
           encrypted_verifier = shlex.quote(sys.argv[4])
+<<<<<<< HEAD
           script = """set -euo pipefail
+=======
+          script = """#!/usr/bin/env bash
+          set -euo pipefail
+>>>>>>> 9f5a35c (fix)
           set +x
           KEY_DIR=__KEY_DIR__
           CLEANUP_UNIT=__CLEANUP_UNIT__
