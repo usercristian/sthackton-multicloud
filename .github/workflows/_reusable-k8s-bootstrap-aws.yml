@@ -75,7 +75,7 @@ jobs:
             --mode eks-bootstrap \
             --region "${AWS_REGION}"
 
-      - name: Preparar senha PostgreSQL em SecureString temporário
+      - name: Preparar senha PostgreSQL para bootstrap EKS
         id: prepare-postgres-password
         env:
           POSTGRES_PASSWORD_SECRET: ${{ secrets.POSTGRES_PASSWORD }}
@@ -90,15 +90,11 @@ jobs:
           set +x
 
           PASSWORD_FILE=""
-          REQUEST_FILE=""
           OCI_TMP_DIR=""
           cleanup() {
             unset POSTGRES_PASSWORD_SECRET AWS_POSTGRES_PASSWORD_SECRET RESOLVED_DB_PASSWORD
             unset ENCODED_PW VAULT_ID
             unset OCI_CLI_KEY_CONTENT
-            if [[ -n "${REQUEST_FILE}" ]]; then
-              rm -f -- "${REQUEST_FILE}"
-            fi
             if [[ -n "${OCI_TMP_DIR}" ]]; then
               rm -rf -- "${OCI_TMP_DIR}"
             fi
@@ -148,41 +144,16 @@ jobs:
           PASSWORD_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-postgres-password.XXXXXX")
           chmod 600 "${PASSWORD_FILE}"
           printf '%s' "${RESOLVED_DB_PASSWORD}" > "${PASSWORD_FILE}"
-          echo "password_file=${PASSWORD_FILE}" >> "${GITHUB_OUTPUT}"
-
-          SSM_PARAMETER_NAME="/solidarytech/bootstrap/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/solidaryadmin-password"
           {
-            echo "ssm_parameter_name=${SSM_PARAMETER_NAME}"
+            echo "password_file=${PASSWORD_FILE}"
             echo "password_source=${DB_PASSWORD_SOURCE}"
           } >> "${GITHUB_OUTPUT}"
-          REQUEST_FILE=$(mktemp "${RUNNER_TEMP}/ssm-securestring-request.XXXXXX")
-          chmod 600 "${REQUEST_FILE}"
-          export RESOLVED_DB_PASSWORD
-          python3 - "${REQUEST_FILE}" "${SSM_PARAMETER_NAME}" <<'PY'
-          import json
-          import os
-          import sys
-
-          with open(sys.argv[1], "w", encoding="utf-8") as request_file:
-              json.dump(
-                  {
-                      "Name": sys.argv[2],
-                      "Type": "SecureString",
-                      "Tier": "Standard",
-                      "Value": os.environ["RESOLVED_DB_PASSWORD"],
-                  },
-                  request_file,
-              )
-          PY
-          aws ssm put-parameter \
-            --cli-input-json "file://${REQUEST_FILE}" \
-            --region "${AWS_REGION}" >/dev/null
-          echo "Senha PostgreSQL preparada como SecureString transitório."
+          echo "Senha PostgreSQL resolvida e armazenada no arquivo temporário protegido do runner."
 
       - name: Garantir réplica PostgreSQL 15 ativa e TCP/5432 liberado na VPC
         id: ensure-postgres-replica
         env:
-          POSTGRES_PASSWORD_PARAMETER: ${{ steps.prepare-postgres-password.outputs.ssm_parameter_name }}
+          POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
         run: |
           set -euo pipefail
           set +x
@@ -248,8 +219,11 @@ jobs:
             fi
           fi
 
-          # 3. Aguarda SSM e sincroniza role/grants sem transportar a senha nos parâmetros do comando.
-          : "${POSTGRES_PASSWORD_PARAMETER:?Parâmetro SecureString PostgreSQL não preparado}"
+          # 3. Aguarda SSM e sincroniza role/grants sem expor senha ou verifier nos parâmetros do comando.
+          if [[ -z "${POSTGRES_PASSWORD_FILE:-}" || ! -r "${POSTGRES_PASSWORD_FILE}" ]]; then
+            echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível." >&2
+            exit 1
+          fi
           SSM_PING="Offline"
           for attempt in $(seq 1 24); do
             SSM_PING=$(aws ssm describe-instance-information \
@@ -267,37 +241,221 @@ jobs:
             exit 1
           fi
 
-          SSM_COMMAND_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-postgres-command.XXXXXX")
-          chmod 600 "${SSM_COMMAND_FILE}"
-          trap 'rm -f -- "${SSM_COMMAND_FILE}"' EXIT
-          python3 - "${SSM_COMMAND_FILE}" "${POSTGRES_PASSWORD_PARAMETER}" <<'PY'
+          umask 077
+          SSM_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/solidarytech-scram.XXXXXX")
+          cleanup_ssm() {
+            unset ENCRYPTED_VERIFIER SCRAM_CIPHERTEXT
+            if [[ -n "${SSM_TMP_DIR}" ]]; then
+              rm -rf -- "${SSM_TMP_DIR}"
+            fi
+            if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
+              rm -f -- "${POSTGRES_PASSWORD_FILE}"
+            fi
+          }
+          trap cleanup_ssm EXIT
+          SSM_KEY_DIR="/run/solidarytech-scram-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          SSM_CLEANUP_UNIT="solidarytech-scram-cleanup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          SSM_PUBLIC_KEY_FILE="${SSM_TMP_DIR}/instance-public.pem"
+          SSM_CIPHERTEXT_FILE="${SSM_TMP_DIR}/encrypted-verifier.b64"
+          SSM_BOOTSTRAP_COMMAND_FILE="${SSM_TMP_DIR}/bootstrap-command.json"
+          SSM_APPLY_COMMAND_FILE="${SSM_TMP_DIR}/apply-command.json"
+
+          print_sanitized_ssm_stderr() {
+            local command_id="$1"
+            local stderr_content
+            stderr_content=$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${command_id}" \
+              --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --query StandardErrorContent \
+              --output text 2>/dev/null || true)
+            SSM_STDERR_CONTENT="${stderr_content}" python3 - <<'PYTHON' >&2
+          import os
+          import re
+
+          content = os.environ.get("SSM_STDERR_CONTENT", "")
+          content = re.sub(
+              r"SCRAM-SHA-256\$[0-9]+:[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]+={0,2}:[A-Za-z0-9+/]+={0,2}",
+              "[SCRAM verifier redacted]",
+              content,
+          )
+          content = content.strip()
+          if content and content != "None":
+              print(content[:4000])
+          else:
+              print("SSM plugin não forneceu detalhes adicionais.")
+          PYTHON
+          }
+
+          wait_for_ssm_command() {
+            local command_id="$1"
+            local status
+            aws ssm wait command-executed \
+              --region "${AWS_REGION}" \
+              --command-id "${command_id}" \
+              --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" >/dev/null 2>&1 || true
+            status=$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${command_id}" \
+              --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --query Status \
+              --output text 2>/dev/null || echo "Unknown")
+            if [[ "${status}" != "Success" ]]; then
+              echo "ERRO: Comando PostgreSQL via SSM falhou (status=${status}); StandardErrorContent sanitizado:" >&2
+              print_sanitized_ssm_stderr "${command_id}"
+              return 1
+            fi
+          }
+
+          python3 - "${SSM_BOOTSTRAP_COMMAND_FILE}" "${SSM_KEY_DIR}" "${SSM_CLEANUP_UNIT}" <<'PY'
           import json
           import shlex
           import sys
 
-          parameter_name = shlex.quote(sys.argv[2])
+          key_dir = shlex.quote(sys.argv[2])
+          cleanup_unit = shlex.quote(sys.argv[3])
           script = """set -euo pipefail
           set +x
-          systemctl enable --now postgresql
-          pg_isready -h 127.0.0.1 -p 5432
-          umask 077
-          SECRET_RESPONSE_FILE=$(mktemp /run/solidarytech-postgres-secret.XXXXXX)
-          trap 'rm -f -- "${SECRET_RESPONSE_FILE}"' EXIT
-          aws ssm get-parameter --name __SSM_PARAMETER_NAME__ --with-decryption --output json > "${SECRET_RESPONSE_FILE}"
-          python3 - "${SECRET_RESPONSE_FILE}" <<'PYTHON' | sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres >/dev/null
+          KEY_DIR=__KEY_DIR__
+          CLEANUP_UNIT=__CLEANUP_UNIT__
+          systemctl enable --now postgresql >/dev/null 2>&1
+          pg_isready -h 127.0.0.1 -p 5432 >/dev/null
+          install -d -m 700 "${KEY_DIR}"
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${KEY_DIR}/private.pem" 2>/dev/null
+          chmod 600 "${KEY_DIR}/private.pem"
+          openssl pkey -in "${KEY_DIR}/private.pem" -pubout -out "${KEY_DIR}/public.pem" 2>/dev/null
+          if ! systemd-run --quiet --unit="${CLEANUP_UNIT}" --on-active=5m \
+            /usr/bin/rm -rf -- "${KEY_DIR}" >/dev/null; then
+            rm -rf -- "${KEY_DIR}"
+            echo "Não foi possível agendar a remoção da chave SCRAM temporária." >&2
+            exit 1
+          fi
+          cat "${KEY_DIR}/public.pem"
+          """
+          script = script.replace("__KEY_DIR__", key_dir).replace("__CLEANUP_UNIT__", cleanup_unit)
+          with open(sys.argv[1], "w", encoding="utf-8") as command_file:
+              json.dump({"commands": [script]}, command_file)
+          PY
+          BOOTSTRAP_CMD_ID=$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "file://${SSM_BOOTSTRAP_COMMAND_FILE}" \
+            --query 'Command.CommandId' \
+            --output text)
+          wait_for_ssm_command "${BOOTSTRAP_CMD_ID}"
+          aws ssm get-command-invocation \
+            --region "${AWS_REGION}" \
+            --command-id "${BOOTSTRAP_CMD_ID}" \
+            --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --query StandardOutputContent \
+            --output text > "${SSM_PUBLIC_KEY_FILE}"
+          if ! openssl pkey -pubin -in "${SSM_PUBLIC_KEY_FILE}" -noout 2>/dev/null; then
+            echo "ERRO: Chave pública temporária da réplica PostgreSQL é inválida." >&2
+            exit 1
+          fi
+
+          POSTGRES_PASSWORD_FILE="${POSTGRES_PASSWORD_FILE}" \
+            python3 .github/scripts/generate-postgres-scram-verifier.py \
+              "${SSM_PUBLIC_KEY_FILE}" > "${SSM_CIPHERTEXT_FILE}"
+          chmod 600 "${SSM_CIPHERTEXT_FILE}"
+          ENCRYPTED_VERIFIER=$(<"${SSM_CIPHERTEXT_FILE}")
+
+          python3 - "${SSM_APPLY_COMMAND_FILE}" "${SSM_KEY_DIR}" "${SSM_CLEANUP_UNIT}" "${ENCRYPTED_VERIFIER}" <<'PY'
           import json
+          import shlex
           import sys
 
-          with open(sys.argv[1], encoding="utf-8") as response_file:
-              password = json.load(response_file)["Parameter"]["Value"]
-          quoted_password = "'" + password.replace("'", "''") + "'"
-          print("ALTER ROLE solidaryadmin WITH LOGIN PASSWORD " + quoted_password + ";")
+          key_dir = shlex.quote(sys.argv[2])
+          cleanup_unit = shlex.quote(sys.argv[3])
+          encrypted_verifier = shlex.quote(sys.argv[4])
+          script = """set -euo pipefail
+          set +x
+          KEY_DIR=__KEY_DIR__
+          CLEANUP_UNIT=__CLEANUP_UNIT__
+          cleanup() {
+            rm -rf -- "${KEY_DIR}"
+            systemctl stop "${CLEANUP_UNIT}.timer" "${CLEANUP_UNIT}.service" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          printf '%s' __ENCRYPTED_VERIFIER__ | base64 --decode > "${KEY_DIR}/verifier.enc"
+          chmod 600 "${KEY_DIR}/verifier.enc"
+          if ! openssl pkeyutl -decrypt -inkey "${KEY_DIR}/private.pem" \
+            -in "${KEY_DIR}/verifier.enc" \
+            -pkeyopt rsa_padding_mode:oaep \
+            -pkeyopt rsa_oaep_md:sha256 \
+            -out "${KEY_DIR}/verifier" 2>/dev/null; then
+            echo "Não foi possível decifrar o verifier SCRAM temporário." >&2
+            exit 1
+          fi
+          chmod 600 "${KEY_DIR}/verifier"
+          for command in sudo psql python3 openssl base64; do
+            if ! command -v "${command}" >/dev/null 2>&1; then
+              echo "Dependência PostgreSQL obrigatória ausente na EC2: ${command}." >&2
+              exit 1
+            fi
+          done
+
+          DATABASES=$(sudo -u postgres psql -v ON_ERROR_STOP=1 -Atq -d postgres \
+            -c "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname;")
+          HAS_SUBSCRIPTION=0
+          while IFS= read -r database; do
+            [[ -z "${database}" ]] && continue
+            SUBSCRIPTION_EXISTS=$(sudo -u postgres psql -v ON_ERROR_STOP=1 -Atq \
+              -d "${database}" -c "SELECT EXISTS (SELECT 1 FROM pg_subscription);")
+            if [[ "${SUBSCRIPTION_EXISTS}" == "t" ]]; then
+              HAS_SUBSCRIPTION=1
+              echo "Subscription lógica encontrada no banco '${database}'; mantendo proteção read-only."
+            fi
+          done <<< "${DATABASES}"
+
+          if [[ "${HAS_SUBSCRIPTION}" -eq 1 ]]; then
+            sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres \
+              -c 'ALTER DATABASE ngos SET default_transaction_read_only = on;' \
+              -c 'ALTER DATABASE donations SET default_transaction_read_only = on;' >/dev/null
+          else
+            sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres \
+              -c 'ALTER DATABASE ngos RESET default_transaction_read_only;' \
+              -c 'ALTER DATABASE donations RESET default_transaction_read_only;' >/dev/null
+          fi
+
+          python3 - "${KEY_DIR}/verifier" <<'PYTHON' | sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres >/dev/null
+          import re
+          import sys
+          from pathlib import Path
+
+          verifier = Path(sys.argv[1]).read_text(encoding="ascii")
+          if not re.fullmatch(
+              r"SCRAM-SHA-256\\$4096:[A-Za-z0-9+/]+={0,2}\\$[A-Za-z0-9+/]+={0,2}:[A-Za-z0-9+/]+={0,2}",
+              verifier,
+          ):
+              raise SystemExit("Verifier SCRAM temporário em formato inválido.")
+          print("SET default_transaction_read_only = off;")
+          print("ALTER ROLE solidaryadmin WITH LOGIN PASSWORD '" + verifier + "';")
           print("GRANT ALL PRIVILEGES ON DATABASE ngos TO solidaryadmin;")
           print("GRANT ALL PRIVILEGES ON DATABASE donations TO solidaryadmin;")
           PYTHON
-          echo "Role PostgreSQL e grants sincronizados."
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d ngos \
+            -c 'SET default_transaction_read_only = off;' \
+            -c 'GRANT ALL PRIVILEGES ON SCHEMA public TO solidaryadmin;' \
+            -c 'GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO solidaryadmin;' \
+            -c 'GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO solidaryadmin;' \
+            -c 'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO solidaryadmin;' \
+            -c 'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO solidaryadmin;' >/dev/null
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -d donations \
+            -c 'SET default_transaction_read_only = off;' \
+            -c 'GRANT ALL PRIVILEGES ON SCHEMA public TO solidaryadmin;' \
+            -c 'GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO solidaryadmin;' \
+            -c 'GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO solidaryadmin;' \
+            -c 'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO solidaryadmin;' \
+            -c 'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO solidaryadmin;' >/dev/null
+          echo "Role PostgreSQL, privilégios e modo de escrita sincronizados."
           """
-          script = script.replace("__SSM_PARAMETER_NAME__", parameter_name)
+          script = (
+              script.replace("__KEY_DIR__", key_dir)
+              .replace("__CLEANUP_UNIT__", cleanup_unit)
+              .replace("__ENCRYPTED_VERIFIER__", encrypted_verifier)
+          )
           with open(sys.argv[1], "w", encoding="utf-8") as command_file:
               json.dump({"commands": [script]}, command_file)
           PY
@@ -305,32 +463,10 @@ jobs:
             --region "${AWS_REGION}" \
             --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
             --document-name "AWS-RunShellScript" \
-            --parameters "file://${SSM_COMMAND_FILE}" \
+            --parameters "file://${SSM_APPLY_COMMAND_FILE}" \
             --query 'Command.CommandId' \
             --output text)
-          if ! aws ssm wait command-executed \
-            --region "${AWS_REGION}" \
-            --command-id "${CMD_ID}" \
-            --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" >/dev/null 2>&1; then
-            SSM_STATUS=$(aws ssm get-command-invocation \
-              --region "${AWS_REGION}" \
-              --command-id "${CMD_ID}" \
-              --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-              --query Status \
-              --output text 2>/dev/null || echo "Unknown")
-            echo "ERRO: Sincronização PostgreSQL via SSM falhou (status=${SSM_STATUS})." >&2
-            exit 1
-          fi
-          SSM_STATUS=$(aws ssm get-command-invocation \
-            --region "${AWS_REGION}" \
-            --command-id "${CMD_ID}" \
-            --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-            --query Status \
-            --output text)
-          if [[ "${SSM_STATUS}" != "Success" ]]; then
-            echo "ERRO: Sincronização PostgreSQL via SSM não concluiu com sucesso (status=${SSM_STATUS})." >&2
-            exit 1
-          fi
+          wait_for_ssm_command "${CMD_ID}"
           echo "Réplica PostgreSQL disponível; senha e privilégios da role solidaryadmin sincronizados."
 
       - name: Setup kubectl
@@ -640,7 +776,6 @@ jobs:
         if: always()
         env:
           POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
-          POSTGRES_PASSWORD_PARAMETER: ${{ steps.prepare-postgres-password.outputs.ssm_parameter_name }}
         run: |
           set -euo pipefail
           set +x
@@ -651,21 +786,10 @@ jobs:
               CLEANUP_FAILED=1
             fi
           fi
-          if [[ -n "${POSTGRES_PASSWORD_PARAMETER:-}" ]]; then
-            if ! DELETE_ERROR=$(aws ssm delete-parameter \
-              --name "${POSTGRES_PASSWORD_PARAMETER}" \
-              --region "${AWS_REGION}" 2>&1); then
-              if ! grep -q "ParameterNotFound" <<<"${DELETE_ERROR}"; then
-                echo "ERRO: Não foi possível remover o SecureString temporário da senha PostgreSQL." >&2
-                CLEANUP_FAILED=1
-              fi
-            fi
-            unset DELETE_ERROR
-          fi
           if [[ "${CLEANUP_FAILED}" -ne 0 ]]; then
             exit 1
           fi
-          echo "Material transitório de senha removido."
+          echo "Arquivo temporário da senha PostgreSQL removido."
 
       - name: Validar manifestos GHCR (com fallback para última tag sha-*)
         id: validate-ghcr
@@ -702,9 +826,54 @@ jobs:
               --command -- env PGSSLMODE=require pg_isready \
                 -h "${AWS_POSTGRES_REPLICA_HOST}" -p "${AWS_POSTGRES_PORT}" -t 5 >/dev/null 2>&1
           }
+          check_pg_auth() {
+            local pod_name="pg-auth-check-${GITHUB_RUN_ID}-$RANDOM"
+            if ! python3 - "${pod_name}" <<'PYTHON' | kubectl apply -f - >/dev/null
+          import json
+          import sys
+
+          print(json.dumps({
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {"name": sys.argv[1], "namespace": "solidarytech"},
+              "spec": {
+                  "restartPolicy": "Never",
+                  "containers": [{
+                      "name": "postgres-auth-check",
+                      "image": "docker.io/library/postgres:15-alpine",
+                      "command": ["sh", "-c", "sleep 3600"],
+                      "envFrom": [{"secretRef": {"name": "solidarytech-db-secret"}}],
+                      "resources": {
+                          "requests": {"cpu": "10m", "memory": "32Mi"},
+                          "limits": {"cpu": "100m", "memory": "64Mi"},
+                      },
+                  }],
+              },
+          }))
+          PYTHON
+            then
+              return 1
+            fi
+            if ! kubectl -n solidarytech wait --for=condition=Ready \
+              "pod/${pod_name}" --timeout=90s >/dev/null 2>&1; then
+              kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
+              return 1
+            fi
+            if ! kubectl -n solidarytech exec "${pod_name}" -- sh -ceu \
+              'for database in ngos donations; do [ "$(PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=require psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$database" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]; done' \
+              >/dev/null 2>&1; then
+              kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
+              return 1
+            fi
+            kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1
+          }
           if check_pg_port && check_pg_ready; then
-            echo "Conectividade TCP/${AWS_POSTGRES_PORT} e resposta PostgreSQL com SSL/TLS confirmadas a partir do EKS."
-            exit 0
+            if check_pg_auth; then
+              echo "Conectividade TCP/${AWS_POSTGRES_PORT}, SSL/TLS e autenticação PostgreSQL confirmadas para ngos e donations."
+              exit 0
+            fi
+            echo "ERRO: PostgreSQL aceitou conexões SSL/TLS, mas a autenticação de solidaryadmin falhou em ngos ou donations." >&2
+            exit 1
           fi
 
           echo "Aviso: Porta TCP/${AWS_POSTGRES_PORT} ou resposta PostgreSQL SSL/TLS indisponível em ${AWS_POSTGRES_REPLICA_HOST}; tentando recuperação automática da réplica..."
@@ -738,8 +907,12 @@ jobs:
 
           for attempt in $(seq 1 6); do
             if check_pg_port && check_pg_ready; then
-              echo "Conectividade TCP/${AWS_POSTGRES_PORT} e resposta PostgreSQL SSL/TLS restauradas após recuperação (tentativa ${attempt}/6)."
-              exit 0
+              if check_pg_auth; then
+                echo "Conectividade TCP/${AWS_POSTGRES_PORT}, SSL/TLS e autenticação PostgreSQL restauradas após recuperação (tentativa ${attempt}/6)."
+                exit 0
+              fi
+              echo "ERRO: Autenticação de solidaryadmin falhou após recuperação da réplica PostgreSQL." >&2
+              exit 1
             fi
             sleep 10
           done

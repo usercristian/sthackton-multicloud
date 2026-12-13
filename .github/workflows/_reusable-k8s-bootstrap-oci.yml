@@ -9,6 +9,9 @@ on:
       table_action:
         description: "Ação executada na tabela DynamoDB (validated ou created)"
         value: ${{ jobs.bootstrap.outputs.table_action }}
+      failure_reason:
+        description: "Categoria sanitizada de falha na validação AWS/DynamoDB"
+        value: ${{ jobs.bootstrap.outputs.failure_reason }}
     secrets:
       AWS_CREDENTIALS:
         required: true
@@ -38,6 +41,7 @@ jobs:
     outputs:
       traefik_endpoint: ${{ steps.summary.outputs.traefik_endpoint }}
       table_action: ${{ steps.aws-dynamodb.outputs.table_action }}
+      failure_reason: ${{ steps.aws-dynamodb.outputs.failure_reason }}
     env:
       OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
@@ -97,6 +101,12 @@ jobs:
         run: |
           set -euo pipefail
           set +x
+          for required_command in oci kubectl helm jq terraform python3; do
+            if ! command -v "${required_command}" >/dev/null 2>&1; then
+              echo "ERRO: Comando obrigatório ausente no runner: ${required_command}." >&2
+              exit 1
+            fi
+          done
           : "${OCI_CLI_TENANCY:?Secret OCI_TENANCY_OCID não configurado}"
           : "${OCI_CLI_USER:?Secret OCI_USER_OCID não configurado}"
           : "${OCI_CLI_FINGERPRINT:?Secret OCI_FINGERPRINT não configurado}"
@@ -309,74 +319,173 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-          : "${AWS_ACCESS_KEY_ID:?Credencial AWS_ACCESS_KEY_ID não preparada}"
-          : "${AWS_SECRET_ACCESS_KEY:?Credencial AWS_SECRET_ACCESS_KEY não preparada}"
+          FAILURE_REASON="unknown"
+          ERROR_FILE=""
+          AWS_CREDENTIALS_FILE=""
+          AWS_SECRET_FILE=""
+          TABLE_JSON_FILE=""
+          TAGS_FILE=""
+          cleanup() {
+            [[ -z "${ERROR_FILE}" ]] || rm -f -- "${ERROR_FILE}"
+            [[ -z "${AWS_CREDENTIALS_FILE}" ]] || rm -f -- "${AWS_CREDENTIALS_FILE}"
+            [[ -z "${AWS_SECRET_FILE}" ]] || rm -f -- "${AWS_SECRET_FILE}"
+            [[ -z "${TABLE_JSON_FILE}" ]] || rm -f -- "${TABLE_JSON_FILE}"
+            [[ -z "${TAGS_FILE}" ]] || rm -f -- "${TAGS_FILE}"
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          }
+          trap cleanup EXIT
 
-          umask 077
-          AWS_CREDENTIALS_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-aws-credentials.XXXXXX")
-          trap 'rm -f -- "${AWS_CREDENTIALS_FILE}"; unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN' EXIT
-          {
-            printf 'AWS_ACCESS_KEY_ID=%s\n' "${AWS_ACCESS_KEY_ID}"
-            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "${AWS_SECRET_ACCESS_KEY}"
-            if [[ -n "${AWS_SESSION_TOKEN:-}" ]]; then
-              printf 'AWS_SESSION_TOKEN=%s\n' "${AWS_SESSION_TOKEN}"
-            fi
-          } > "${AWS_CREDENTIALS_FILE}"
-          chmod 600 "${AWS_CREDENTIALS_FILE}"
-
-          kubectl create secret generic solidarytech-aws-credentials \
-            --namespace solidarytech \
-            --from-env-file="${AWS_CREDENTIALS_FILE}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
-          if ! kubectl -n solidarytech get secret solidarytech-aws-credentials -o json \
-            | jq -e '(.data.AWS_ACCESS_KEY_ID | length > 0) and (.data.AWS_SECRET_ACCESS_KEY | length > 0)' >/dev/null; then
-            echo "ERRO: Secret solidarytech-aws-credentials incompleto no namespace solidarytech." >&2
+          fail() {
+            FAILURE_REASON="$1"
+            printf 'failure_reason=%s\n' "${FAILURE_REASON}" >> "${GITHUB_OUTPUT}"
+            printf 'ERRO (%s): %s\n' "${FAILURE_REASON}" "$2" >&2
             exit 1
-          fi
-
-          kubectl -n argocd annotate application solidarytech-oci-prod \
-            argocd.argoproj.io/refresh=hard --overwrite >/dev/null 2>&1 || true
-
-          AWS_REGION=""
-          for attempt in {1..120}; do
-            if AWS_REGION=$(kubectl get configmap solidarytech-config \
-              --namespace solidarytech \
-              -o jsonpath='{.data.AWS_REGION}' 2>/dev/null) && [[ -n "${AWS_REGION}" ]]; then
-              break
+          }
+          for required_command in aws kubectl jq python3; do
+            if ! command -v "${required_command}" >/dev/null 2>&1; then
+              fail required_cli_missing "Comando obrigatório ausente: ${required_command}."
             fi
-            sleep 5
           done
-          if [[ -z "${AWS_REGION}" ]]; then
-            echo "ERRO: ConfigMap solidarytech-config/AWS_REGION não disponível." >&2
-            exit 1
+          classify_aws_error() {
+            if grep -Eqi 'ExpiredToken|ExpiredTokenException|RequestExpired' "${ERROR_FILE}"; then
+              printf 'expired_token'
+            elif grep -Eqi 'AccessDenied|AccessDeniedException|UnauthorizedOperation' "${ERROR_FILE}"; then
+              printf 'access_denied'
+            elif grep -Eqi 'ResourceNotFoundException|TableNotFound' "${ERROR_FILE}"; then
+              printf 'table_not_found'
+            elif grep -Eqi 'InvalidClientTokenId|UnrecognizedClientException|SignatureDoesNotMatch|InvalidSignatureException' "${ERROR_FILE}"; then
+              printf 'authentication_failed'
+            elif grep -Eqi 'Could not connect|EndpointConnectionError|Connect timeout|Read timeout|Connection closed' "${ERROR_FILE}"; then
+              printf 'communication_failed'
+            else
+              printf 'aws_request_failed'
+            fi
+          }
+          AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+          AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+          AWS_SESSION_TOKEN="${AWS_SESSION_TOKEN:-}"
+          if [[ -z "${AWS_ACCESS_KEY_ID}" && -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
+            fail credentials_missing "As credenciais AWS não foram preparadas."
           fi
-          export AWS_REGION AWS_DEFAULT_REGION="${AWS_REGION}"
+          if [[ -z "${AWS_ACCESS_KEY_ID}" || -z "${AWS_SECRET_ACCESS_KEY}" ]]; then
+            fail credentials_incomplete "O par access key/secret key está incompleto."
+          fi
+          if [[ "${AWS_ACCESS_KEY_ID}" == ASIA* && -z "${AWS_SESSION_TOKEN}" ]]; then
+            fail credentials_incomplete "A access key é temporária, mas o session token está ausente."
+          fi
+          EXPECTED_AWS_REGION="us-east-1"
+          export AWS_REGION="${EXPECTED_AWS_REGION}" AWS_DEFAULT_REGION="${EXPECTED_AWS_REGION}"
+          ERROR_FILE=$(mktemp "${RUNNER_TEMP}/aws-bootstrap-error.XXXXXX")
+          AWS_SECRET_FILE=$(mktemp "${RUNNER_TEMP}/aws-identity.XXXXXX")
+
+          if ! aws sts get-caller-identity --region "${EXPECTED_AWS_REGION}" --output json \
+            >"${AWS_SECRET_FILE}" 2>"${ERROR_FILE}"; then
+            fail "$(classify_aws_error)" "A validação de identidade AWS falhou."
+          fi
+          if ! jq -e '.Account and .Arn and .UserId' "${AWS_SECRET_FILE}" >/dev/null 2>&1; then
+            fail authentication_failed "A resposta de identidade AWS não contém os campos esperados."
+          fi
+
+          CONFIG_REGION=""
+          if ! CONFIG_REGION=$(kubectl get configmap solidarytech-config \
+            --namespace solidarytech -o jsonpath='{.data.AWS_REGION}' 2>"${ERROR_FILE}"); then
+            fail cluster_configuration_missing "Não foi possível ler AWS_REGION do ConfigMap solidarytech-config."
+          fi
+          if [[ -z "${CONFIG_REGION}" ]]; then
+            fail cluster_configuration_missing "ConfigMap solidarytech-config/AWS_REGION está vazio."
+          fi
+          if [[ "${CONFIG_REGION}" != "${EXPECTED_AWS_REGION}" ]]; then
+            fail region_mismatch "A região do cluster não corresponde à região AWS esperada."
+          fi
 
           TABLE_NAME="solidarytech-volunteers"
           TABLE_ACTION="validated"
-          if ! TABLE_JSON=$(aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${AWS_REGION}" --output json 2>/dev/null); then
-            aws dynamodb create-table \
+          TABLE_JSON_FILE=$(mktemp "${RUNNER_TEMP}/aws-dynamodb-table.XXXXXX")
+          if ! aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${EXPECTED_AWS_REGION}" --output json \
+            >"${TABLE_JSON_FILE}" 2>"${ERROR_FILE}"; then
+            ERROR_CATEGORY=$(classify_aws_error)
+            if [[ "${ERROR_CATEGORY}" != "table_not_found" ]]; then
+              fail "${ERROR_CATEGORY}" "A consulta da tabela DynamoDB falhou."
+            fi
+            if ! aws dynamodb create-table \
               --table-name "${TABLE_NAME}" \
-              --attribute-definitions AttributeName=volunteer_id,AttributeType=S \
-              --key-schema AttributeName=volunteer_id,KeyType=HASH \
+              --attribute-definitions AttributeName=id,AttributeType=S \
+              --key-schema AttributeName=id,KeyType=HASH \
               --billing-mode PAY_PER_REQUEST \
               --tags Key=Project,Value=SolidaryTech Key=Environment,Value=Production Key=CostCenter,Value=NGO-Core \
-              --region "${AWS_REGION}" >/dev/null
-            aws dynamodb wait table-exists --table-name "${TABLE_NAME}" --region "${AWS_REGION}"
-            TABLE_JSON=$(aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${AWS_REGION}" --output json)
+              --region "${EXPECTED_AWS_REGION}" >/dev/null 2>"${ERROR_FILE}"; then
+              fail "$(classify_aws_error)" "A criação da tabela DynamoDB falhou."
+            fi
             TABLE_ACTION="created"
           fi
 
+          if ! aws dynamodb wait table-exists --table-name "${TABLE_NAME}" \
+            --region "${EXPECTED_AWS_REGION}" >/dev/null 2>"${ERROR_FILE}"; then
+            WAIT_FAILURE=$(classify_aws_error)
+            [[ "${WAIT_FAILURE}" != "aws_request_failed" ]] || WAIT_FAILURE="communication_failed"
+            fail "${WAIT_FAILURE}" "A tabela DynamoDB não ficou disponível no tempo limite."
+          fi
+          if ! aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${EXPECTED_AWS_REGION}" --output json \
+            >"${TABLE_JSON_FILE}" 2>"${ERROR_FILE}"; then
+            fail "$(classify_aws_error)" "A tabela DynamoDB não pôde ser validada após aguardar disponibilidade."
+          fi
           if ! jq -e '
             (.Table.KeySchema | length) == 1 and
-            any(.Table.KeySchema[]; .AttributeName == "volunteer_id" and .KeyType == "HASH") and
-            any(.Table.AttributeDefinitions[]; .AttributeName == "volunteer_id" and .AttributeType == "S")
-          ' <<<"${TABLE_JSON}" >/dev/null; then
-            echo "ERRO: Tabela ${TABLE_NAME} possui schema incompatível." >&2
-            exit 1
+            any(.Table.KeySchema[]; .AttributeName == "id" and .KeyType == "HASH") and
+            any(.Table.AttributeDefinitions[]; .AttributeName == "id" and .AttributeType == "S") and
+            .Table.TableStatus == "ACTIVE" and
+            .Table.BillingModeSummary.BillingMode == "PAY_PER_REQUEST"
+          ' "${TABLE_JSON_FILE}" >/dev/null 2>&1; then
+            fail table_schema_incompatible "A tabela não corresponde ao contrato id/S com PAY_PER_REQUEST."
+          fi
+          TABLE_ARN=$(jq -r '.Table.TableArn // empty' "${TABLE_JSON_FILE}")
+          if [[ -z "${TABLE_ARN}" ]]; then
+            fail table_schema_incompatible "A resposta da tabela não contém o ARN esperado."
+          fi
+          TAGS_FILE=$(mktemp "${RUNNER_TEMP}/aws-dynamodb-tags.XXXXXX")
+          if ! aws dynamodb list-tags-of-resource --resource-arn "${TABLE_ARN}" \
+            --region "${EXPECTED_AWS_REGION}" --output json >"${TAGS_FILE}" 2>"${ERROR_FILE}"; then
+            fail "$(classify_aws_error)" "Não foi possível validar as tags FinOps da tabela."
+          fi
+          if ! jq -e '
+            ([.Tags[]? | select(
+              (.Key == "Project" and .Value == "SolidaryTech") or
+              (.Key == "Environment" and .Value == "Production") or
+              (.Key == "CostCenter" and .Value == "NGO-Core")
+            )] | length) == 3
+          ' "${TAGS_FILE}" >/dev/null 2>&1; then
+            if ! aws dynamodb tag-resource --resource-arn "${TABLE_ARN}" \
+              --tags Key=Project,Value=SolidaryTech Key=Environment,Value=Production Key=CostCenter,Value=NGO-Core \
+              --region "${EXPECTED_AWS_REGION}" >/dev/null 2>"${ERROR_FILE}"; then
+              fail "$(classify_aws_error)" "Não foi possível aplicar as tags FinOps obrigatórias."
+            fi
           fi
 
+          umask 077
+          AWS_CREDENTIALS_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-aws-credentials.XXXXXX")
+          {
+            printf 'AWS_ACCESS_KEY_ID=%s\n' "${AWS_ACCESS_KEY_ID}"
+            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "${AWS_SECRET_ACCESS_KEY}"
+            printf 'AWS_SESSION_TOKEN=%s\n' "${AWS_SESSION_TOKEN}"
+          } > "${AWS_CREDENTIALS_FILE}"
+          chmod 600 "${AWS_CREDENTIALS_FILE}"
+          if ! kubectl create secret generic solidarytech-aws-credentials \
+            --namespace solidarytech \
+            --from-env-file="${AWS_CREDENTIALS_FILE}" \
+            --dry-run=client -o yaml | kubectl apply -f - >/dev/null; then
+            fail secret_update_failed "Não foi possível aplicar o Secret de credenciais AWS."
+          fi
+          if ! kubectl -n solidarytech get secret solidarytech-aws-credentials -o json \
+            | jq -e '(.data.AWS_ACCESS_KEY_ID | length > 0) and
+                (.data.AWS_SECRET_ACCESS_KEY | length > 0) and
+                (.data.AWS_SESSION_TOKEN != null)' >/dev/null; then
+            fail secret_validation_failed "O Secret de credenciais AWS está incompleto."
+          fi
+
+          if ! kubectl -n argocd annotate application solidarytech-oci-prod \
+            argocd.argoproj.io/refresh=hard --overwrite >/dev/null 2>"${ERROR_FILE}"; then
+            fail argocd_refresh_failed "Não foi possível solicitar hard refresh da Application ArgoCD."
+          fi
           DEPLOY_READY=0
           for attempt in {1..120}; do
             if kubectl get deployment volunteer-service --namespace solidarytech >/dev/null 2>&1; then
@@ -386,20 +495,23 @@ jobs:
             sleep 5
           done
           if [[ "${DEPLOY_READY}" -ne 1 ]]; then
-            echo "ERRO: Deployment volunteer-service não foi sincronizado pelo ArgoCD no tempo limite." >&2
-            kubectl -n argocd get application solidarytech-oci-prod -o jsonpath='{.status.sync.status} {.status.health.status} {.status.conditions}' || true
-            exit 1
+            fail deployment_missing "Deployment volunteer-service não foi sincronizado pelo ArgoCD no prazo."
           fi
-          kubectl rollout restart deployment/volunteer-service --namespace solidarytech
-          if ! kubectl rollout status deployment/volunteer-service --namespace solidarytech --timeout=300s; then
-            echo "ERRO: Rollout de deployment/volunteer-service no OKE excedeu o tempo limite (300s)." >&2
-            kubectl -n solidarytech describe pods -l app=volunteer-service || true
-            kubectl -n solidarytech logs -l app=volunteer-service --all-containers --tail=30 || true
-            kubectl -n solidarytech logs -l app=volunteer-service --all-containers --previous --tail=30 || true
-            kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
-            exit 1
+          if ! kubectl rollout restart deployment/volunteer-service --namespace solidarytech \
+            >/dev/null 2>"${ERROR_FILE}"; then
+            fail rollout_restart_failed "Não foi possível reiniciar deployment/volunteer-service."
           fi
-          echo "table_action=${TABLE_ACTION}" >> "${GITHUB_OUTPUT}"
+          if ! kubectl rollout status deployment/volunteer-service --namespace solidarytech --timeout=300s \
+            >/dev/null 2>"${ERROR_FILE}"; then
+            fail rollout_timeout "Rollout de volunteer-service não ficou Ready em 300 segundos."
+          fi
+          if ! kubectl -n solidarytech get deployment volunteer-service -o json \
+            | jq -e '(.status.readyReplicas // 0) >= (.spec.replicas // 1)' >/dev/null; then
+            fail rollout_not_ready "O Deployment não possui todas as réplicas Ready."
+          fi
+          printf 'table_action=%s\n' "${TABLE_ACTION}" >> "${GITHUB_OUTPUT}"
+          printf 'failure_reason=none\n' >> "${GITHUB_OUTPUT}"
+          echo "Credenciais AWS validadas; tabela DynamoDB compatível e rollout volunteer-service Ready."
 
       - name: Gerar sumário do bootstrap OKE
         id: summary
@@ -410,6 +522,7 @@ jobs:
           GHCR_VALIDATION_STATUS: ${{ steps.validate-ghcr.outputs.ghcr_status }}
           AWS_DYNAMODB_STATUS: ${{ steps.aws-dynamodb.outcome }}
           AWS_TABLE_ACTION: ${{ steps.aws-dynamodb.outputs.table_action }}
+          AWS_FAILURE_REASON: ${{ steps.aws-dynamodb.outputs.failure_reason }}
           VAULT_ID: ${{ steps.vault-preflight.outputs.vault_id }}
         run: |
           set -u
@@ -427,7 +540,8 @@ jobs:
             echo "|---|---|"
             printf '| Job OCI OKE / Bootstrap | `%s` |\n' "${JOB_STATUS}"
             printf '| Bootstrap ArgoCD/Traefik/Secrets | `%s` (GHCR: `%s`) |\n' "${BOOTSTRAP_STATUS:-ignorado}" "${GHCR_VALIDATION_STATUS:-n/a}"
-            printf '| Credenciais AWS e DynamoDB | `%s` (tabela: `%s`) |\n' "${AWS_DYNAMODB_STATUS:-ignorado}" "${AWS_TABLE_ACTION:-n/a}"
+            printf '| Credenciais AWS e DynamoDB | `%s` (tabela: `%s`; causa: `%s`) |\n' \
+              "${AWS_DYNAMODB_STATUS:-ignorado}" "${AWS_TABLE_ACTION:-n/a}" "${AWS_FAILURE_REASON:-n/a}"
             printf '| Endpoint Traefik OKE | `%s` |\n' "${TRAEFIK_ENDPOINT:-aguardando LB}"
             printf '| OCI Vault ID | `%s` |\n' "${VAULT_ID:-n/a}"
             echo

@@ -36,6 +36,7 @@ jobs:
           OKE_ENDPOINT: ${{ needs['bootstrap-oke'].outputs.traefik_endpoint }}
           EKS_ENDPOINT: ${{ needs['bootstrap-eks'].outputs.traefik_endpoint }}
           OKE_TABLE_ACTION: ${{ needs['bootstrap-oke'].outputs.table_action }}
+          OKE_FAILURE_REASON: ${{ needs['bootstrap-oke'].outputs.failure_reason }}
         run: |
           set -u
           {
@@ -43,8 +44,8 @@ jobs:
             echo
             echo "| Cluster | Status | Endpoint Traefik |"
             echo "|---|---|---|"
-            printf '| OCI OKE Warm Standby (`k8s/overlays/oci-prod`) | `%s` (DynamoDB: `%s`) | `%s` |\n' \
-              "${OKE_STATUS:-ignorado}" "${OKE_TABLE_ACTION:-n/a}" "${OKE_ENDPOINT:-aguardando LB}"
+            printf '| OCI OKE Warm Standby (`k8s/overlays/oci-prod`) | `%s` (DynamoDB: `%s`; causa: `%s`) | `%s` |\n' \
+              "${OKE_STATUS:-ignorado}" "${OKE_TABLE_ACTION:-n/a}" "${OKE_FAILURE_REASON:-n/a}" "${OKE_ENDPOINT:-aguardando LB}"
             printf '| AWS EKS Primary (`k8s/overlays/aws-primary`) | `%s` | `%s` |\n' \
               "${EKS_STATUS:-ignorado}" "${EKS_ENDPOINT:-aguardando LB}"
             echo

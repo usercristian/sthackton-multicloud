@@ -95,6 +95,7 @@ def register_volunteer():
 
     volunteer_id = str(uuid.uuid4())
     item = {
+        'id': volunteer_id,
         'volunteer_id': volunteer_id,
         'name': data['name'],
         'email': data['email'],
