@@ -12,7 +12,7 @@ variable "table_name" {
 variable "hash_key" {
   description = "Chave de partição (HASH) da tabela DynamoDB"
   type        = string
-  default     = "volunteer_id"
+  default     = "id"
 }
 
 variable "billing_mode" {

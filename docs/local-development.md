@@ -80,14 +80,16 @@ scripts SQL existentes dos serviços somente quando o volume de dados é criado.
 O `AWS_SQS_URL` fica vazio por padrão, mantendo a integração opcional de SQS
 do serviço de doações desativada localmente.
 
-O DynamoDB Local é usado por `volunteer-service`, não por `donation-service`.
+DynamoDB Local é usado por `volunteer-service`, não por `donation-service`.
 O inicializador cria idempotentemente a tabela `solidarytech-volunteers` com
-chave de partição `volunteer_id` do tipo string e capacidade sob demanda. O
-serviço consulta voluntários por `ngo_id` com `Scan`; não há GSI definido no
-código nem no ConfigMap Kubernetes. Não foi encontrada definição DynamoDB nos
-módulos Terraform existentes em `infra/`, portanto a paridade com Terraform
-não pode ser verificada. O nome da tabela e a chave local refletem o contrato
-atual da aplicação e do manifesto Kubernetes.
+chave de partição `id` do tipo string e capacidade sob demanda. Os itens também
+mantêm `volunteer_id` como identificador de API compatível com clientes
+existentes. O serviço consulta voluntários por `ngo_id` com `Scan`; não há GSI
+definido no código nem no ConfigMap Kubernetes. O módulo Terraform AWS usa a
+mesma chave `id`. A chave primária de uma tabela existente não pode ser alterada
+no local: antes de aplicar Terraform a uma tabela antiga com `volunteer_id`, é
+necessário planejar migração e preservação dos dados. O bootstrap OKE rejeita
+um schema antigo sem apagar ou recriar a tabela automaticamente.
 
 `AWS_ENDPOINT_URL` direciona somente o serviço local ao DynamoDB Local. O
 código mantém o endpoint padrão do SDK quando essa variável não está definida,

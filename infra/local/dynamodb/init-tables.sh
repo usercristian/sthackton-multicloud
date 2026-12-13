@@ -23,14 +23,38 @@ if aws dynamodb describe-table \
   --endpoint-url "$AWS_ENDPOINT_URL" \
   --region "$AWS_REGION" \
   >/dev/null 2>&1; then
-  echo "DynamoDB table already exists: $AWS_DYNAMODB_TABLE"
+  EXISTING_KEY_COUNT=$(aws dynamodb describe-table \
+    --table-name "$AWS_DYNAMODB_TABLE" \
+    --endpoint-url "$AWS_ENDPOINT_URL" \
+    --region "$AWS_REGION" \
+    --query 'length(Table.KeySchema)' \
+    --output text)
+  EXISTING_HASH_KEY=$(aws dynamodb describe-table \
+    --table-name "$AWS_DYNAMODB_TABLE" \
+    --endpoint-url "$AWS_ENDPOINT_URL" \
+    --region "$AWS_REGION" \
+    --query 'Table.KeySchema[0].AttributeName' \
+    --output text)
+  EXISTING_HASH_TYPE=$(aws dynamodb describe-table \
+    --table-name "$AWS_DYNAMODB_TABLE" \
+    --endpoint-url "$AWS_ENDPOINT_URL" \
+    --region "$AWS_REGION" \
+    --query 'Table.AttributeDefinitions[?AttributeName==`id`].AttributeType | [0]' \
+    --output text)
+  if [ "$EXISTING_KEY_COUNT" != "1" ] ||
+     [ "$EXISTING_HASH_KEY" != "id" ] ||
+     [ "$EXISTING_HASH_TYPE" != "S" ]; then
+    echo "DynamoDB table $AWS_DYNAMODB_TABLE has an incompatible primary key; migrate it before restarting local services." >&2
+    exit 1
+  fi
+  echo "DynamoDB table already exists with the expected schema: $AWS_DYNAMODB_TABLE"
   exit 0
 fi
 
 aws dynamodb create-table \
   --table-name "$AWS_DYNAMODB_TABLE" \
-  --attribute-definitions AttributeName=volunteer_id,AttributeType=S \
-  --key-schema AttributeName=volunteer_id,KeyType=HASH \
+  --attribute-definitions AttributeName=id,AttributeType=S \
+  --key-schema AttributeName=id,KeyType=HASH \
   --billing-mode PAY_PER_REQUEST \
   --endpoint-url "$AWS_ENDPOINT_URL" \
   --region "$AWS_REGION"
