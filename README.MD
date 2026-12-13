@@ -38,7 +38,16 @@ Os scripts [`services/ngo-service/db/init.sql`](./services/ngo-service/db/init.s
 
 ## Desenvolvimento local
 
-O ambiente Docker Compose sobe os três serviços, PostgreSQL e DynamoDB Local sem collector ou backend de observabilidade. Requer Docker Engine com Compose v2, Bash e `curl`.
+O ambiente Docker Compose destina-se exclusivamente à execução local na máquina do desenvolvedor e sobe os três microsserviços, PostgreSQL e DynamoDB Local (sem collector ou backend de observabilidade e sem credenciais reais). Requer Docker Engine com Compose v2; os scripts auxiliares usam Bash e `curl`.
+
+Para subir diretamente após clonar o repositório (usando os valores placeholder/dummy locais definidos em `docker-compose.yml` e `.env.example`):
+
+```bash
+cp -n .env.example .env
+docker compose up --build
+```
+
+Ou utilizando o script auxiliar para operar e executar o smoke test local:
 
 ```bash
 ./scripts/dev-local.sh up
@@ -49,15 +58,11 @@ O ambiente Docker Compose sobe os três serviços, PostgreSQL e DynamoDB Local s
 
 As portas HTTP locais são 8080 (`ngo-service`), 8081 (`volunteer-service`) e 8082 (`donation-service`). `./scripts/dev-local.sh reset` para os serviços e remove os volumes; execute `up` depois para recriar os bancos vazios. Consulte [`docs/local-development.md`](./docs/local-development.md) para configuração, endpoints, persistência e testes.
 
-`up` constrói uma vez com `--quiet-pull` e cache local Buildx/BuildKit; `smoke-test` só verifica serviços já iniciados. No CI, o Compose faz um único build local antes do smoke test, sem exportar imagens como arquivos entre jobs. DynamoDB Local usa um healthcheck TCP executado por Java e o initializer aguarda a API do DynamoDB responder antes de criar a tabela.
+DynamoDB Local usa um healthcheck TCP executado por Java e o initializer aguarda a API do DynamoDB responder antes de criar a tabela `solidarytech-volunteers`. No GitHub Actions, o Docker Compose não é subido no runner: apenas a sintaxe do arquivo (`docker compose --env-file .env.example config -q`) é validada estaticamente.
 
 ## Containers e CI
 
-Há um Dockerfile em cada diretório de serviço. O workflow [`ci-apps.yml`](./.github/workflows/ci-apps.yml) é acionado por alterações nos serviços/workflows em `master`, por pull requests para `master` ou manualmente (`workflow_dispatch`). Ele identifica quais serviços precisam ser processados e chama o workflow reutilizável [`_reusable-ci-devsecops.yml`](./.github/workflows/_reusable-ci-devsecops.yml).
-
-Antes de qualquer build, scan ou publicação, o `ci-apps.yml` executa `unit-and-static-validation` (pytest nos dois serviços Python, `go test -race`, `bash -n`, validação do Compose e build Kustomize) e `local-compose-integration` (um build dos containers e smoke test). Os três jobs de serviço continuam sob `Scope Discovery`, mas só iniciam quando ambos os gates passam. Os testes unitários vivem neste workflow; o reutilizável mantém lint, SAST/SCA, build, scan e publicação.
-
-Todos os workflows, inclusive os reutilizáveis, escrevem um resumo final com status de jobs/etapas e orientação para localizar falhas nos logs. O Compose usa Java para o healthcheck TCP do DynamoDB Local; o initializer aguarda a API responder antes de criar a tabela.
+Há um Dockerfile em cada diretório de serviço. O workflow [`ci-apps.yml`](./.github/workflows/ci-apps.yml) é acionado por alterações nos serviços, manifests ou workflows em `master`, por pull requests para `master` ou manualmente (`workflow_dispatch`). Ele executa `Unit Tests` (pytest nos dois serviços Python, `go test -race`, `bash -n`, validação estática do Compose e build Kustomize dos dois overlays) e `Scope Discovery` em paralelo; em seguida aciona o workflow reutilizável [`_reusable-ci-devsecops.yml`](./.github/workflows/_reusable-ci-devsecops.yml) (Linter, SAST & SCA e Build & Push no GHCR) apenas para os serviços selecionados, atualiza os overlays em `Update GitOps` e publica um único resumo consolidado final em `Resumo CI/CD`.
 
 O pipeline configura:
 
@@ -70,7 +75,7 @@ O workflow de publicação autentica no `ghcr.io` exclusivamente via `GITHUB_TOK
 
 O workflow consolidado [`dr-failover-and-chaos.yml`](./.github/workflows/dr-failover-and-chaos.yml) (com seletor único `operation`: `smoke-apm`, `chaos-self-healing` ou `failover-eks-to-oke`, além de `repository_dispatch` para o Alertmanager) é separado do CI de aplicações e reutiliza [`_reusable-smoke-validation.yml`](./.github/workflows/_reusable-smoke-validation.yml). `smoke-apm` descobre o LoadBalancer do OKE e envia 15 ciclos GET/POST pelos paths do Ingress para gerar tráfego no pipeline OTel/Datadog. `chaos-self-healing` escala temporariamente `donation-service` para zero, aguarda até seis minutos pelo Alertmanager e pelo consumidor `repository_dispatch` no próprio `dr-failover-and-chaos.yml`, e executa fallback de restauração para a contagem original. `failover-eks-to-oke` ativa a contingência no OKE Warm Standby e valida `/ngos`, `/donations` e `/volunteers/1`. Em todos os casos, TCP/6443 é liberado somente para o IPv4 temporário do runner e revogado em `if: always()`.
 
-Em `push` para `master` e em `workflow_dispatch`, o job `update-gitops-manifests` roda após os builds/publicações, atualiza somente os serviços bem-sucedidos tanto em `k8s/overlays/oci-prod/kustomization.yaml` quanto em `k8s/overlays/aws-primary/kustomization.yaml` com o nome da imagem no GHCR, tag imutável `sha-<commit>` e digest `sha256:...`, fazendo `git pull --rebase origin master` antes do commit/push. O commit usa a mensagem `chore(gitops): update ghcr image refs to sha-<sha-curto> [skip ci]`; ArgoCD/GitOps observa a mudança no Git e reconcilia os Deployments com imagens rastreáveis e imutáveis. Testes unitários isolados cobrem os handlers; o smoke test Compose cobre criação/listagem local, sem substituir testes de integração contra serviços externos.
+Em `push` para `master` e em `workflow_dispatch`, o job `Update GitOps` (`update-gitops-manifests`) roda após os builds/publicações, atualiza somente os serviços bem-sucedidos tanto em `k8s/overlays/oci-prod/kustomization.yaml` quanto em `k8s/overlays/aws-primary/kustomization.yaml` com o nome da imagem no GHCR, tag imutável `sha-<commit>` e digest `sha256:...`, fazendo `git pull --rebase origin master` antes do commit/push. O commit usa a mensagem `chore(gitops): update ghcr image refs to sha-<sha-curto> [skip ci]`; ArgoCD/GitOps observa a mudança no Git e reconcilia os Deployments com imagens rastreáveis e imutáveis. Ao final, o job único `Resumo CI/CD` publica a tabela consolidada de todas as etapas no `$GITHUB_STEP_SUMMARY`. Testes unitários isolados cobrem os handlers; o smoke test Compose fica disponível para validação local na máquina do desenvolvedor.
 
 ## Kubernetes e Kustomize
 

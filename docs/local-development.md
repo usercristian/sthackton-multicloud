@@ -113,12 +113,14 @@ python -m pytest services/volunteer-service/tests -v
 cd services/donation-service && go test -race -v ./...
 ```
 
-O workflow [`ci-apps.yml`](../.github/workflows/ci-apps.yml) executa os testes,
-valida scripts shell, Compose e o overlay Kustomize, e roda a integração
-Docker Compose antes de permitir build, scan ou publicação. A descoberta de
-escopo continua selecionando quais imagens serão construídas; um
-`workflow_dispatch` valida e constrói os três serviços. O workflow reutilizável
-mantém lint, SAST/SCA, build e scan de imagens.
+O workflow [`ci-apps.yml`](../.github/workflows/ci-apps.yml) executa os testes
+unitários (`Unit Tests`), valida scripts shell, a sintaxe do `docker-compose.yml`
+e os overlays Kustomize antes de permitir build, scan ou publicação. A execução
+de containers via Docker Compose é destinada apenas à máquina do desenvolvedor
+e não roda no runner do GitHub Actions. A descoberta de escopo (`Scope Discovery`)
+seleciona quais serviços serão construídos; um `workflow_dispatch` valida e
+constrói os três serviços. O workflow reutilizável mantém `Linter`, `SAST & SCA`
+e `Build & Push`, e o resumo consolidado único é publicado ao final em `Resumo CI/CD`.
 
 ## Smoke remoto, APM e chaos
 

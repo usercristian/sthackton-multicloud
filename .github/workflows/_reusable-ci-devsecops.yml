@@ -21,6 +21,21 @@ on:
         type: boolean
         default: false
     outputs:
+      lint_status:
+        description: "Resultado da etapa de Linter"
+        value: ${{ jobs.lint.outputs.lint_status }}
+      sast_status:
+        description: "Resultado da etapa SAST (gosec ou Bandit)"
+        value: ${{ jobs['security-sast-sca'].outputs.sast_status }}
+      trivy_fs_status:
+        description: "Resultado do Trivy FS (SCA e secrets)"
+        value: ${{ jobs['security-sast-sca'].outputs.trivy_fs }}
+      image_scan_status:
+        description: "Resultado do Trivy Image"
+        value: ${{ jobs['docker-build-and-scan'].outputs.image_scan }}
+      publish_status:
+        description: "Resultado da publicação multi-arch no GHCR"
+        value: ${{ jobs['docker-build-and-scan'].outputs.multiarch_publish }}
       image_name:
         description: "Nome completo da imagem publicada no GHCR"
         value: ${{ jobs['docker-build-and-scan'].outputs.image_name }}
@@ -33,14 +48,13 @@ on:
 
 jobs:
   # =========================================================================
-  # ESTÁGIO 2: Linter / Static Analysis
+  # Linter / Static Analysis
   # =========================================================================
   lint:
-    name: "2. Linter"
+    name: Linter
     runs-on: ubuntu-latest
     outputs:
-      go_linter: ${{ steps.go_linter.outcome }}
-      python_linter: ${{ steps.python_linter.outcome }}
+      lint_status: ${{ steps.go_linter.outcome != 'skipped' && steps.go_linter.outcome || steps.python_linter.outcome }}
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -59,7 +73,7 @@ jobs:
           go vet ./...
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
           golangci-lint run
-          
+
       - name: Setup Python
         if: inputs.language == 'python'
         uses: actions/setup-python@v5
@@ -75,14 +89,13 @@ jobs:
           flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 
   # =========================================================================
-  # ESTÁGIO 3: Security Scan (SAST & SCA com Regra de Bloqueio CRITICAL)
+  # Security Scan (SAST & SCA com Regra de Bloqueio CRITICAL)
   # =========================================================================
   security-sast-sca:
-    name: "3. SAST & SCA"
+    name: SAST & SCA
     runs-on: ubuntu-latest
     outputs:
-      gosec: ${{ steps.gosec.outcome }}
-      bandit: ${{ steps.bandit.outcome }}
+      sast_status: ${{ steps.gosec.outcome != 'skipped' && steps.gosec.outcome || steps.bandit.outcome }}
       trivy_fs: ${{ steps.trivy_fs.outcome }}
     steps:
       - name: Checkout do código
@@ -126,21 +139,18 @@ jobs:
           trivy fs --scanners vuln,secret --severity CRITICAL --exit-code 1 ${{ inputs.service_path }}
 
   # =========================================================================
-  # ESTÁGIO 4: Docker Build (multi-arch) & Container Security Scan
+  # Docker Build (multi-arch) & Container Security Scan
   # =========================================================================
   docker-build-and-scan:
-    name: "4. Docker Build & Scan"
+    name: Build & Push
     needs: [lint, security-sast-sca]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     outputs:
-      scan_build: ${{ steps.scan_build.outcome }}
       image_scan: ${{ steps.image_scan.outcome }}
-      ghcr_auth: ${{ steps.ghcr_auth.outcome }}
       multiarch_publish: ${{ steps.publish_multiarch.outcome }}
-      credential_cleanup: ${{ steps.credentials_cleanup.outcome }}
       image_name: ${{ steps.image_meta.outputs.image_name }}
       image_tag: ${{ steps.image_meta.outputs.image_tag }}
       image_digest: ${{ steps.publish_multiarch.outputs.digest }}
@@ -237,92 +247,3 @@ jobs:
         if: always() && inputs.push_image
         run: |
           rm -f "${RUNNER_TEMP}/solidarytech-docker/config.json"
-
-  execution-summary:
-    name: Resumo consolidado DevSecOps
-    if: always()
-    needs:
-      - lint
-      - security-sast-sca
-      - docker-build-and-scan
-    runs-on: ubuntu-latest
-    steps:
-      - name: Publicar status de jobs e detalhes
-        if: always()
-        env:
-          SERVICE_NAME: ${{ inputs.service_name }}
-          LINT_STATUS: ${{ needs.lint.result }}
-          SECURITY_STATUS: ${{ needs['security-sast-sca'].result }}
-          BUILD_STATUS: ${{ needs['docker-build-and-scan'].result }}
-          GO_LINTER_STATUS: ${{ needs.lint.outputs.go_linter }}
-          PYTHON_LINTER_STATUS: ${{ needs.lint.outputs.python_linter }}
-          GOSEC_STATUS: ${{ needs['security-sast-sca'].outputs.gosec }}
-          BANDIT_STATUS: ${{ needs['security-sast-sca'].outputs.bandit }}
-          TRIVY_FS_STATUS: ${{ needs['security-sast-sca'].outputs.trivy_fs }}
-          SCAN_BUILD_STATUS: ${{ needs['docker-build-and-scan'].outputs.scan_build }}
-          IMAGE_SCAN_STATUS: ${{ needs['docker-build-and-scan'].outputs.image_scan }}
-          GHCR_AUTH_STATUS: ${{ needs['docker-build-and-scan'].outputs.ghcr_auth }}
-          PUBLISH_STATUS: ${{ needs['docker-build-and-scan'].outputs.multiarch_publish }}
-          CLEANUP_STATUS: ${{ needs['docker-build-and-scan'].outputs.credential_cleanup }}
-          IMAGE_NAME: ${{ needs['docker-build-and-scan'].outputs.image_name }}
-          IMAGE_TAG: ${{ needs['docker-build-and-scan'].outputs.image_tag }}
-          IMAGE_DIGEST: ${{ needs['docker-build-and-scan'].outputs.image_digest }}
-        run: |
-          set -u
-          status_label() {
-            case "$1" in
-              success) printf 'sucesso' ;;
-              failure|cancelled) printf 'falha' ;;
-              skipped|'') printf 'ignorado' ;;
-              *) printf '%s' "$1" ;;
-            esac
-          }
-          status_detail() {
-            case "$1" in
-              success) printf 'Job concluído sem erro.' ;;
-              failure|cancelled) printf 'Consulte os logs deste job para identificar o step com erro.' ;;
-              skipped|'') printf 'Job ignorado devido a condição ou dependência.' ;;
-              *) printf 'Consulte os logs deste job.' ;;
-            esac
-          }
-          {
-            echo "## Resumo DevSecOps — ${SERVICE_NAME}"
-            echo
-            echo "| Job | Status | Resultado / detalhes |"
-            echo "|---|---|---|"
-            printf '| Lint | %s | %s |\n' \
-              "$(status_label "${LINT_STATUS}")" "$(status_detail "${LINT_STATUS}")"
-            printf '| Go linter | %s | %s |\n' \
-              "$(status_label "${GO_LINTER_STATUS}")" "$(status_detail "${GO_LINTER_STATUS}")"
-            printf '| Python linter | %s | %s |\n' \
-              "$(status_label "${PYTHON_LINTER_STATUS}")" "$(status_detail "${PYTHON_LINTER_STATUS}")"
-            printf '| SAST, SCA e secret scan | %s | %s |\n' \
-              "$(status_label "${SECURITY_STATUS}")" "$(status_detail "${SECURITY_STATUS}")"
-            printf '| gosec | %s | %s |\n' \
-              "$(status_label "${GOSEC_STATUS}")" "$(status_detail "${GOSEC_STATUS}")"
-            printf '| Bandit | %s | %s |\n' \
-              "$(status_label "${BANDIT_STATUS}")" "$(status_detail "${BANDIT_STATUS}")"
-            printf '| Trivy filesystem | %s | %s |\n' \
-              "$(status_label "${TRIVY_FS_STATUS}")" "$(status_detail "${TRIVY_FS_STATUS}")"
-            printf '| Build, scan de imagem e publicação | %s | %s |\n' \
-              "$(status_label "${BUILD_STATUS}")" "$(status_detail "${BUILD_STATUS}")"
-            printf '| Build ARM64 para scan | %s | %s |\n' \
-              "$(status_label "${SCAN_BUILD_STATUS}")" "$(status_detail "${SCAN_BUILD_STATUS}")"
-            printf '| Trivy image | %s | %s |\n' \
-              "$(status_label "${IMAGE_SCAN_STATUS}")" "$(status_detail "${IMAGE_SCAN_STATUS}")"
-            printf '| Autenticação GHCR | %s | %s |\n' \
-              "$(status_label "${GHCR_AUTH_STATUS}")" "$(status_detail "${GHCR_AUTH_STATUS}")"
-            printf '| Publicação multi-arch GHCR | %s | %s |\n' \
-              "$(status_label "${PUBLISH_STATUS}")" "$(status_detail "${PUBLISH_STATUS}")"
-            printf '| Limpeza de credenciais | %s | %s |\n' \
-              "$(status_label "${CLEANUP_STATUS}")" "$(status_detail "${CLEANUP_STATUS}")"
-            if [[ -n "${IMAGE_NAME:-}" && -n "${IMAGE_TAG:-}" ]]; then
-              echo
-              printf -- '- Referência de tag imutável: `%s:%s`\n' "${IMAGE_NAME}" "${IMAGE_TAG}"
-            fi
-            if [[ -n "${IMAGE_DIGEST:-}" ]]; then
-              printf -- '- Digest publicado: `%s`\n' "${IMAGE_DIGEST}"
-            fi
-            echo
-            echo "Em caso de falha, consulte os logs do job indicado; o step correspondente contém o erro detalhado."
-          } >> "${GITHUB_STEP_SUMMARY}"

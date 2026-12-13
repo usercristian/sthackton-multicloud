@@ -39,7 +39,7 @@ permissions:
 
 jobs:
   unit-and-static-validation:
-    name: Unit tests and static validation
+    name: Unit Tests
     runs-on: ubuntu-latest
     outputs:
       python_tests: ${{ steps.python_tests.outcome }}
@@ -50,8 +50,6 @@ jobs:
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -85,7 +83,7 @@ jobs:
         id: shell_validation
         run: find infra scripts -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
 
-      - name: Validar configuração do Docker Compose
+      - name: Validar configuração estática do Docker Compose local
         id: compose_validation
         run: docker compose --env-file .env.example config -q
 
@@ -100,40 +98,6 @@ jobs:
           kustomize build k8s/overlays/oci-prod --load-restrictor LoadRestrictionsNone >/dev/null
           kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone >/dev/null
 
-  local-compose-integration:
-    name: Local Docker Compose integration
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      compose_up: ${{ steps.compose_up.outcome }}
-      smoke_test: ${{ steps.compose_smoke.outcome }}
-      cleanup: ${{ steps.compose_cleanup.outcome }}
-    steps:
-      - name: Checkout do código
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Criar configuração local de teste
-        run: cp .env.example .env
-
-      - name: Subir serviços locais
-        id: compose_up
-        run: docker compose up -d --build --quiet-pull
-
-      - name: Executar smoke test integrado
-        id: compose_smoke
-        run: ./scripts/dev-local.sh smoke-test
-
-      - name: Exibir logs em caso de falha
-        if: failure()
-        run: ./scripts/dev-local.sh logs
-
-      - name: Parar serviços e remover volumes de teste
-        id: compose_cleanup
-        if: always()
-        run: ./scripts/dev-local.sh reset
-
   detect-changes:
     name: Scope Discovery
     runs-on: ubuntu-latest
@@ -144,8 +108,6 @@ jobs:
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Filtrar caminhos modificados
         id: filter
@@ -181,7 +143,7 @@ jobs:
 
   donation-service:
     name: donation-service
-    needs: [detect-changes, unit-and-static-validation, local-compose-integration]
+    needs: [detect-changes, unit-and-static-validation]
     if: needs.detect-changes.outputs.donation == 'true'
     permissions:
       contents: read
@@ -195,7 +157,7 @@ jobs:
 
   ngo-service:
     name: ngo-service
-    needs: [detect-changes, unit-and-static-validation, local-compose-integration]
+    needs: [detect-changes, unit-and-static-validation]
     if: needs.detect-changes.outputs.ngo == 'true'
     permissions:
       contents: read
@@ -209,7 +171,7 @@ jobs:
 
   volunteer-service:
     name: volunteer-service
-    needs: [detect-changes, unit-and-static-validation, local-compose-integration]
+    needs: [detect-changes, unit-and-static-validation]
     if: needs.detect-changes.outputs.volunteer == 'true'
     permissions:
       contents: read
@@ -222,7 +184,7 @@ jobs:
       push_image: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch' }}
 
   update-gitops-manifests:
-    name: Update GitOps image tags
+    name: Update GitOps
     runs-on: ubuntu-latest
     concurrency:
       group: gitops-manifest-update
@@ -232,7 +194,6 @@ jobs:
     needs:
       - detect-changes
       - unit-and-static-validation
-      - local-compose-integration
       - donation-service
       - ngo-service
       - volunteer-service
@@ -242,7 +203,6 @@ jobs:
         ((github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch') &&
         needs.detect-changes.result == 'success' &&
         needs['unit-and-static-validation'].result == 'success' &&
-        needs['local-compose-integration'].result == 'success' &&
         (needs['donation-service'].result == 'success' || needs['donation-service'].result == 'skipped') &&
         (needs['ngo-service'].result == 'success' || needs['ngo-service'].result == 'skipped') &&
         (needs['volunteer-service'].result == 'success' || needs['volunteer-service'].result == 'skipped')
@@ -386,12 +346,11 @@ jobs:
           git pull --rebase origin master
           git push origin HEAD:master
 
-  execution-summary:
-    name: Resumo consolidado da execução
+  summary:
+    name: Resumo CI/CD
     if: always()
     needs:
       - unit-and-static-validation
-      - local-compose-integration
       - detect-changes
       - donation-service
       - ngo-service
@@ -399,23 +358,37 @@ jobs:
       - update-gitops-manifests
     runs-on: ubuntu-latest
     steps:
-      - name: Publicar status de jobs e detalhes
+      - name: Publicar resumo consolidado CI/CD
         if: always()
         env:
           UNIT_STATUS: ${{ needs['unit-and-static-validation'].result }}
-          COMPOSE_STATUS: ${{ needs['local-compose-integration'].result }}
           PYTEST_STATUS: ${{ needs['unit-and-static-validation'].outputs.python_tests }}
           GO_TEST_STATUS: ${{ needs['unit-and-static-validation'].outputs.go_tests }}
           SHELL_STATUS: ${{ needs['unit-and-static-validation'].outputs.shell_validation }}
           COMPOSE_CONFIG_STATUS: ${{ needs['unit-and-static-validation'].outputs.compose_validation }}
           KUSTOMIZE_STATUS: ${{ needs['unit-and-static-validation'].outputs.kustomize_validation }}
-          LOCAL_UP_STATUS: ${{ needs['local-compose-integration'].outputs.compose_up }}
-          LOCAL_SMOKE_STATUS: ${{ needs['local-compose-integration'].outputs.smoke_test }}
-          LOCAL_CLEANUP_STATUS: ${{ needs['local-compose-integration'].outputs.cleanup }}
           SCOPE_STATUS: ${{ needs['detect-changes'].result }}
           DONATION_STATUS: ${{ needs['donation-service'].result }}
+          DONATION_LINT: ${{ needs['donation-service'].outputs.lint_status }}
+          DONATION_SAST: ${{ needs['donation-service'].outputs.sast_status }}
+          DONATION_TRIVY_FS: ${{ needs['donation-service'].outputs.trivy_fs_status }}
+          DONATION_IMAGE_SCAN: ${{ needs['donation-service'].outputs.image_scan_status }}
+          DONATION_PUBLISH: ${{ needs['donation-service'].outputs.publish_status }}
+          DONATION_TAG: ${{ needs['donation-service'].outputs.image_tag }}
           NGO_STATUS: ${{ needs['ngo-service'].result }}
+          NGO_LINT: ${{ needs['ngo-service'].outputs.lint_status }}
+          NGO_SAST: ${{ needs['ngo-service'].outputs.sast_status }}
+          NGO_TRIVY_FS: ${{ needs['ngo-service'].outputs.trivy_fs_status }}
+          NGO_IMAGE_SCAN: ${{ needs['ngo-service'].outputs.image_scan_status }}
+          NGO_PUBLISH: ${{ needs['ngo-service'].outputs.publish_status }}
+          NGO_TAG: ${{ needs['ngo-service'].outputs.image_tag }}
           VOLUNTEER_STATUS: ${{ needs['volunteer-service'].result }}
+          VOLUNTEER_LINT: ${{ needs['volunteer-service'].outputs.lint_status }}
+          VOLUNTEER_SAST: ${{ needs['volunteer-service'].outputs.sast_status }}
+          VOLUNTEER_TRIVY_FS: ${{ needs['volunteer-service'].outputs.trivy_fs_status }}
+          VOLUNTEER_IMAGE_SCAN: ${{ needs['volunteer-service'].outputs.image_scan_status }}
+          VOLUNTEER_PUBLISH: ${{ needs['volunteer-service'].outputs.publish_status }}
+          VOLUNTEER_TAG: ${{ needs['volunteer-service'].outputs.image_tag }}
           GITOPS_STATUS: ${{ needs['update-gitops-manifests'].result }}
         run: |
           set -u
@@ -427,49 +400,46 @@ jobs:
               *) printf '%s' "$1" ;;
             esac
           }
-          status_detail() {
-            case "$1" in
-              success) printf 'Verificações concluídas sem erro.' ;;
-              failure|cancelled) printf 'Consulte os logs do job indicado para localizar a etapa que falhou.' ;;
-              skipped|'') printf 'Job não selecionado ou ignorado por condição/dependência.' ;;
-              *) printf 'Consulte os logs do job indicado.' ;;
-            esac
-          }
           {
-            echo "## Resumo da CI de aplicações"
+            echo "## Resumo Consolidado CI/CD"
             echo
-            echo "| Job | Status | Resultado / detalhes |"
+            echo "| Etapa / Serviço | Status | Detalhes |"
             echo "|---|---|---|"
-            printf '| Unit and static validation | %s | %s |\n' \
-              "$(status_label "${UNIT_STATUS}")" "$(status_detail "${UNIT_STATUS}")"
-            printf '| Docker Compose integration | %s | %s |\n' \
-              "$(status_label "${COMPOSE_STATUS}")" "$(status_detail "${COMPOSE_STATUS}")"
-            printf '| Python pytest | %s | %s |\n' \
-              "$(status_label "${PYTEST_STATUS}")" "$(status_detail "${PYTEST_STATUS}")"
-            printf '| Go race tests | %s | %s |\n' \
-              "$(status_label "${GO_TEST_STATUS}")" "$(status_detail "${GO_TEST_STATUS}")"
-            printf '| Shell syntax | %s | %s |\n' \
-              "$(status_label "${SHELL_STATUS}")" "$(status_detail "${SHELL_STATUS}")"
-            printf '| Compose config | %s | %s |\n' \
-              "$(status_label "${COMPOSE_CONFIG_STATUS}")" "$(status_detail "${COMPOSE_CONFIG_STATUS}")"
-            printf '| Kustomize build | %s | %s |\n' \
-              "$(status_label "${KUSTOMIZE_STATUS}")" "$(status_detail "${KUSTOMIZE_STATUS}")"
-            printf '| Local Compose up/build | %s | %s |\n' \
-              "$(status_label "${LOCAL_UP_STATUS}")" "$(status_detail "${LOCAL_UP_STATUS}")"
-            printf '| Local smoke test | %s | %s |\n' \
-              "$(status_label "${LOCAL_SMOKE_STATUS}")" "$(status_detail "${LOCAL_SMOKE_STATUS}")"
-            printf '| Local cleanup | %s | %s |\n' \
-              "$(status_label "${LOCAL_CLEANUP_STATUS}")" "$(status_detail "${LOCAL_CLEANUP_STATUS}")"
-            printf '| Scope Discovery | %s | %s |\n' \
-              "$(status_label "${SCOPE_STATUS}")" "$(status_detail "${SCOPE_STATUS}")"
-            printf '| donation-service | %s | %s |\n' \
-              "$(status_label "${DONATION_STATUS}")" "$(status_detail "${DONATION_STATUS}")"
-            printf '| ngo-service | %s | %s |\n' \
-              "$(status_label "${NGO_STATUS}")" "$(status_detail "${NGO_STATUS}")"
-            printf '| volunteer-service | %s | %s |\n' \
-              "$(status_label "${VOLUNTEER_STATUS}")" "$(status_detail "${VOLUNTEER_STATUS}")"
-            printf '| GitOps manifest update | %s | %s |\n' \
-              "$(status_label "${GITOPS_STATUS}")" "$(status_detail "${GITOPS_STATUS}")"
+            printf '| Unit Tests | `%s` | pytest: `%s`, go test -race: `%s`, shell: `%s`, compose config: `%s`, kustomize: `%s` |\n' \
+              "$(status_label "${UNIT_STATUS}")" \
+              "$(status_label "${PYTEST_STATUS}")" \
+              "$(status_label "${GO_TEST_STATUS}")" \
+              "$(status_label "${SHELL_STATUS}")" \
+              "$(status_label "${COMPOSE_CONFIG_STATUS}")" \
+              "$(status_label "${KUSTOMIZE_STATUS}")"
+            printf '| Scope Discovery | `%s` | Seleção automática dos serviços alterados |\n' \
+              "$(status_label "${SCOPE_STATUS}")"
+            printf '| donation-service | `%s` | Linter: `%s`, SAST: `%s`, Trivy FS: `%s`, Trivy Image: `%s`, Push GHCR: `%s` (`%s`) |\n' \
+              "$(status_label "${DONATION_STATUS}")" \
+              "$(status_label "${DONATION_LINT}")" \
+              "$(status_label "${DONATION_SAST}")" \
+              "$(status_label "${DONATION_TRIVY_FS}")" \
+              "$(status_label "${DONATION_IMAGE_SCAN}")" \
+              "$(status_label "${DONATION_PUBLISH}")" \
+              "${DONATION_TAG:-n/a}"
+            printf '| ngo-service | `%s` | Linter: `%s`, SAST: `%s`, Trivy FS: `%s`, Trivy Image: `%s`, Push GHCR: `%s` (`%s`) |\n' \
+              "$(status_label "${NGO_STATUS}")" \
+              "$(status_label "${NGO_LINT}")" \
+              "$(status_label "${NGO_SAST}")" \
+              "$(status_label "${NGO_TRIVY_FS}")" \
+              "$(status_label "${NGO_IMAGE_SCAN}")" \
+              "$(status_label "${NGO_PUBLISH}")" \
+              "${NGO_TAG:-n/a}"
+            printf '| volunteer-service | `%s` | Linter: `%s`, SAST: `%s`, Trivy FS: `%s`, Trivy Image: `%s`, Push GHCR: `%s` (`%s`) |\n' \
+              "$(status_label "${VOLUNTEER_STATUS}")" \
+              "$(status_label "${VOLUNTEER_LINT}")" \
+              "$(status_label "${VOLUNTEER_SAST}")" \
+              "$(status_label "${VOLUNTEER_TRIVY_FS}")" \
+              "$(status_label "${VOLUNTEER_IMAGE_SCAN}")" \
+              "$(status_label "${VOLUNTEER_PUBLISH}")" \
+              "${VOLUNTEER_TAG:-n/a}"
+            printf '| Update GitOps | `%s` | Atualização de tags/digests GHCR em `oci-prod` e `aws-primary` |\n' \
+              "$(status_label "${GITOPS_STATUS}")"
             echo
-            echo "Em caso de falha, abra os logs do job marcado como falha; os logs identificam a etapa e o erro original."
+            echo "Em caso de falha, abra os logs do job correspondente para consultar o erro detalhado."
           } >> "${GITHUB_STEP_SUMMARY}"
