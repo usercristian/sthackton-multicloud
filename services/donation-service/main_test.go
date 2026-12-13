@@ -118,11 +118,11 @@ type unitTestConnector struct {
 }
 
 func (c unitTestConnector) Connect(context.Context) (driver.Conn, error) {
-	return unitTestConnection{store: c.store}, nil
+	return unitTestConnection(c), nil
 }
 
 func (c unitTestConnector) Driver() driver.Driver {
-	return unitTestDriver{store: c.store}
+	return unitTestDriver(c)
 }
 
 type unitTestDriver struct {
@@ -130,7 +130,7 @@ type unitTestDriver struct {
 }
 
 func (d unitTestDriver) Open(string) (driver.Conn, error) {
-	return unitTestConnection{store: d.store}, nil
+	return unitTestConnection(d), nil
 }
 
 type unitTestConnection struct {
