@@ -141,9 +141,16 @@ jobs:
           fi
           printf '::add-mask::%s\n' "${RESOLVED_DB_PASSWORD}"
 
-          PASSWORD_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-postgres-password.XXXXXX")
-          chmod 600 "${PASSWORD_FILE}"
+          umask 077
+          PASSWORD_FILE="${RUNNER_TEMP}/solidarytech-pg-pass.tmp"
+          rm -f -- "${PASSWORD_FILE}"
           printf '%s' "${RESOLVED_DB_PASSWORD}" > "${PASSWORD_FILE}"
+          chmod 600 "${PASSWORD_FILE}"
+          if [[ ! -r "${PASSWORD_FILE}" || ! -s "${PASSWORD_FILE}" ]]; then
+            echo "ERRO: Falha ao gravar o arquivo temporário da senha PostgreSQL." >&2
+            exit 1
+          fi
+          echo "POSTGRES_PASSWORD_FILE=${PASSWORD_FILE}" >> "${GITHUB_ENV}"
           {
             echo "password_file=${PASSWORD_FILE}"
             echo "password_source=${DB_PASSWORD_SOURCE}"
@@ -152,8 +159,6 @@ jobs:
 
       - name: Garantir réplica PostgreSQL 15 ativa e TCP/5432 liberado na VPC
         id: ensure-postgres-replica
-        env:
-          POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
         run: |
           set -euo pipefail
           set +x
@@ -220,8 +225,9 @@ jobs:
           fi
 
           # 3. Aguarda SSM e sincroniza role/grants sem expor senha ou verifier nos parâmetros do comando.
-          if [[ -z "${POSTGRES_PASSWORD_FILE:-}" || ! -r "${POSTGRES_PASSWORD_FILE}" ]]; then
-            echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível." >&2
+          POSTGRES_PASSWORD_FILE="${POSTGRES_PASSWORD_FILE:-${RUNNER_TEMP}/solidarytech-pg-pass.tmp}"
+          if [[ -z "${POSTGRES_PASSWORD_FILE}" || ! -r "${POSTGRES_PASSWORD_FILE}" || ! -s "${POSTGRES_PASSWORD_FILE}" ]]; then
+            echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível ou está vazio." >&2
             exit 1
           fi
           SSM_PING="Offline"
@@ -243,13 +249,12 @@ jobs:
 
           umask 077
           SSM_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/solidarytech-scram.XXXXXX")
+          # Mantém POSTGRES_PASSWORD_FILE até sync-secrets (último consumidor); a remoção ocorre em
+          # sync-secrets (trap cleanup EXIT) e nos steps de limpeza if: always().
           cleanup_ssm() {
             unset ENCRYPTED_VERIFIER SCRAM_CIPHERTEXT
             if [[ -n "${SSM_TMP_DIR}" ]]; then
               rm -rf -- "${SSM_TMP_DIR}"
-            fi
-            if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
-              rm -f -- "${POSTGRES_PASSWORD_FILE}"
             fi
           }
           trap cleanup_ssm EXIT
@@ -686,7 +691,6 @@ jobs:
         env:
           GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
           GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
           DB_PASSWORD_SOURCE: ${{ steps.prepare-postgres-password.outputs.password_source }}
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
         run: |
@@ -694,12 +698,16 @@ jobs:
           set +x
 
           AWS_CREDS_ENV_FILE=""
+          POSTGRES_PASSWORD_FILE="${POSTGRES_PASSWORD_FILE:-${RUNNER_TEMP}/solidarytech-pg-pass.tmp}"
           cleanup() {
             unset GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN
             unset RESOLVED_DB_PASSWORD
             unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
             unset DD_API_KEY
             [[ -n "${AWS_CREDS_ENV_FILE}" ]] && rm -f -- "${AWS_CREDS_ENV_FILE}"
+            if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
+              rm -f -- "${POSTGRES_PASSWORD_FILE}"
+            fi
           }
           trap cleanup EXIT
 
@@ -721,8 +729,8 @@ jobs:
           kubectl -n solidarytech patch serviceaccount default \
             -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' >/dev/null
 
-          if [[ -z "${POSTGRES_PASSWORD_FILE:-}" || ! -r "${POSTGRES_PASSWORD_FILE}" ]]; then
-            echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível." >&2
+          if [[ -z "${POSTGRES_PASSWORD_FILE}" || ! -r "${POSTGRES_PASSWORD_FILE}" || ! -s "${POSTGRES_PASSWORD_FILE}" ]]; then
+            echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível ou está vazio." >&2
             exit 1
           fi
           RESOLVED_DB_PASSWORD=$(<"${POSTGRES_PASSWORD_FILE}")
@@ -776,18 +784,19 @@ jobs:
 
       - name: Remover senha transitória após sincronização
         if: always()
-        env:
-          POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
         run: |
           set -euo pipefail
           set +x
           CLEANUP_FAILED=0
-          if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
-            if ! rm -f -- "${POSTGRES_PASSWORD_FILE}"; then
-              echo "ERRO: Não foi possível remover o arquivo temporário da senha PostgreSQL." >&2
-              CLEANUP_FAILED=1
+          FALLBACK_PASSWORD_FILE="${RUNNER_TEMP}/solidarytech-pg-pass.tmp"
+          for candidate in "${POSTGRES_PASSWORD_FILE:-}" "${FALLBACK_PASSWORD_FILE}"; do
+            if [[ -n "${candidate}" ]]; then
+              if ! rm -f -- "${candidate}"; then
+                echo "ERRO: Não foi possível remover o arquivo temporário da senha PostgreSQL." >&2
+                CLEANUP_FAILED=1
+              fi
             fi
-          fi
+          done
           if [[ "${CLEANUP_FAILED}" -ne 0 ]]; then
             exit 1
           fi
@@ -979,4 +988,12 @@ jobs:
 
       - name: Limpar credenciais temporárias do runner
         if: always()
-        run: rm -f -- "${RUNNER_TEMP}/aws-credentials" "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json" "${HOME}/.kube/config"
+        run: |
+          rm -f -- \
+            "${RUNNER_TEMP}/aws-credentials" \
+            "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json" \
+            "${RUNNER_TEMP}/solidarytech-pg-pass.tmp" \
+            "${HOME}/.kube/config"
+          if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
+            rm -f -- "${POSTGRES_PASSWORD_FILE}"
+          fi

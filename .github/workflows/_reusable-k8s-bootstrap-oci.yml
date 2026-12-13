@@ -43,6 +43,8 @@ jobs:
       table_action: ${{ steps.aws-dynamodb.outputs.table_action }}
       failure_reason: ${{ steps.aws-dynamodb.outputs.failure_reason }}
     env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
       OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
       OCI_CLI_REGION: sa-saopaulo-1
@@ -373,7 +375,7 @@ jobs:
           if [[ "${AWS_ACCESS_KEY_ID}" == ASIA* && -z "${AWS_SESSION_TOKEN}" ]]; then
             fail credentials_incomplete "A access key é temporária, mas o session token está ausente."
           fi
-          EXPECTED_AWS_REGION="us-east-1"
+          EXPECTED_AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
           export AWS_REGION="${EXPECTED_AWS_REGION}" AWS_DEFAULT_REGION="${EXPECTED_AWS_REGION}"
           ERROR_FILE=$(mktemp "${RUNNER_TEMP}/aws-bootstrap-error.XXXXXX")
           AWS_SECRET_FILE=$(mktemp "${RUNNER_TEMP}/aws-identity.XXXXXX")
@@ -386,15 +388,28 @@ jobs:
             fail authentication_failed "A resposta de identidade AWS não contém os campos esperados."
           fi
 
+          if ! { kubectl create namespace solidarytech --dry-run=client -o yaml \
+            | kubectl apply -f -; } >/dev/null 2>"${ERROR_FILE}"; then
+            fail namespace_ensure_failed "Não foi possível garantir o namespace solidarytech no cluster."
+          fi
+
           CONFIG_REGION=""
-          if ! CONFIG_REGION=$(kubectl get configmap solidarytech-config \
-            --namespace solidarytech -o jsonpath='{.data.AWS_REGION}' 2>"${ERROR_FILE}"); then
-            fail cluster_configuration_missing "Não foi possível ler AWS_REGION do ConfigMap solidarytech-config."
-          fi
-          if [[ -z "${CONFIG_REGION}" ]]; then
-            fail cluster_configuration_missing "ConfigMap solidarytech-config/AWS_REGION está vazio."
-          fi
-          if [[ "${CONFIG_REGION}" != "${EXPECTED_AWS_REGION}" ]]; then
+          set +e
+          CONFIG_REGION=$(kubectl get configmap solidarytech-config \
+            --namespace solidarytech -o jsonpath='{.data.AWS_REGION}' 2>"${ERROR_FILE}")
+          CONFIG_GET_RC=$?
+          set -e
+          if [[ "${CONFIG_GET_RC}" -ne 0 ]]; then
+            if grep -Eqi 'NotFound|not found' "${ERROR_FILE}"; then
+              CONFIG_REGION="${EXPECTED_AWS_REGION}"
+              echo "Aviso: ConfigMap solidarytech-config ainda não existe no namespace solidarytech (cold start antes do sync inicial do ArgoCD); assumindo AWS_REGION=${CONFIG_REGION} configurada no workflow."
+            else
+              fail cluster_configuration_missing "Não foi possível consultar o ConfigMap solidarytech-config no cluster."
+            fi
+          elif [[ -z "${CONFIG_REGION}" ]]; then
+            CONFIG_REGION="${EXPECTED_AWS_REGION}"
+            echo "Aviso: ConfigMap solidarytech-config não define AWS_REGION; assumindo AWS_REGION=${CONFIG_REGION} configurada no workflow."
+          elif [[ "${CONFIG_REGION}" != "${EXPECTED_AWS_REGION}" ]]; then
             fail region_mismatch "A região do cluster não corresponde à região AWS esperada."
           fi
 
