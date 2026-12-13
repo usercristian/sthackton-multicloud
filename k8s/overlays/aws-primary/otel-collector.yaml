@@ -145,6 +145,11 @@ metadata:
 spec:
   replicas: 1
   revisionHistoryLimit: 0
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: otel-collector
@@ -154,6 +159,7 @@ spec:
         app.kubernetes.io/name: otel-collector
         app.kubernetes.io/component: telemetry-gateway
     spec:
+      terminationGracePeriodSeconds: 15
       serviceAccountName: otel-collector
       nodeSelector:
         kubernetes.io/os: linux

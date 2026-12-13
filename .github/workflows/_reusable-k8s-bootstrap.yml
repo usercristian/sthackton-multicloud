@@ -323,7 +323,12 @@ jobs:
             sleep 5
           done
           kubectl rollout restart deployment/volunteer-service --namespace solidarytech
-          kubectl rollout status deployment/volunteer-service --namespace solidarytech --timeout=180s
+          if ! kubectl rollout status deployment/volunteer-service --namespace solidarytech --timeout=300s; then
+            echo "ERRO: Rollout de deployment/volunteer-service no OKE excedeu o tempo limite (300s)." >&2
+            kubectl -n solidarytech describe pods -l app=volunteer-service || true
+            kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
+            exit 1
+          fi
           echo "table_action=${TABLE_ACTION}" >> "${GITHUB_OUTPUT}"
 
       - name: Gerar sumário do bootstrap OKE
@@ -508,13 +513,12 @@ jobs:
             --namespace traefik \
             --create-namespace \
             --set deployment.replicas=1 \
-            --set service.type=LoadBalancer \
             --set resources.requests.cpu=100m \
             --set resources.requests.memory=128Mi \
             --set resources.limits.cpu=250m \
             --set resources.limits.memory=256Mi \
             --wait \
-            --timeout 10m
+            --timeout 5m
 
       - name: Sincronizar Secrets no namespace solidarytech
         id: sync-secrets
@@ -656,7 +660,16 @@ jobs:
           set -euo pipefail
           kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone | kubectl apply -f -
           for deploy in ngo-service donation-service volunteer-service otel-collector; do
-            kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s
+            if ! kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s; then
+              echo "ERRO: Rollout de deployment/${deploy} no EKS excedeu o tempo limite (300s)." >&2
+              if [[ "${deploy}" == "otel-collector" ]]; then
+                kubectl -n solidarytech describe pods -l "app.kubernetes.io/name=${deploy}" || true
+              else
+                kubectl -n solidarytech describe pods -l "app=${deploy}" || true
+              fi
+              kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
+              exit 1
+            fi
           done
 
       - name: Gerar sumário do bootstrap EKS
