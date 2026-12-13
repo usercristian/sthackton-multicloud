@@ -137,12 +137,13 @@ Implementation must follow this incremental order:
 ### 5.2 GitHub Actions Workflow Architecture and Governance
 - Do not create isolated manual workflows per individual cloud provider or resource; consolidate operational entrypoints by lifecycle domain.
 - All internal reusable workflows (`on: workflow_call`) MUST use the `_reusable-*.yml` filename prefix to separate orchestration entrypoints from reusable modules.
-- Orchestrate multicloud operations using multi-stage execution with parallelism (`needs` combined with parallel jobs for independent OCI and AWS stages) to minimize total pipeline execution time while respecting dependency order (e.g., `aws-data` before `aws-eks` on `apply`, and `aws-eks` before `aws-data` and `oci-prod` on `destroy`).
-- Minimize `workflow_dispatch` inputs: prefer direct dispatch with zero inputs whenever possible, or at most a single `choice` selector (such as `action`: `apply`/`destroy`, or `operation`: single choice), avoiding free-text fields and redundant manual confirmation inputs.
+- Reusable workflows (`_reusable-*.yml`) MUST NOT bundle mutually exclusive per-provider jobs gated by `if:` conditions; split provider-specific reusable modules into dedicated files (e.g., `_reusable-k8s-bootstrap-oci.yml` and `_reusable-k8s-bootstrap-aws.yml`) with concise job names so the GitHub Actions graph displays no `skipped` nodes and avoids truncated titles.
+- Orchestrate multicloud operations using multi-stage execution with parallelism (`needs` combined with parallel jobs for independent OCI and AWS stages) to minimize total pipeline execution time while respecting dependency order (e.g., `aws-data` before `aws-eks` and `oci-data` before `oci-k8s` on `apply`, and the reverse order on `destroy-finops` / `destroy-all`).
+- Minimize `workflow_dispatch` inputs: prefer direct dispatch with zero inputs whenever possible, or at most a single `choice` selector (such as `action`: `apply`/`destroy-finops`/`destroy-all`, or `operation`: single choice), avoiding free-text fields and redundant manual confirmation inputs.
 - Maintain a lean top-level entrypoint catalog in `.github/workflows/`:
   - `ci-apps.yml` (automatic push/PR and direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-ci-devsecops.yml` in parallel per microservice).
-  - `infra-multicloud-lifecycle.yml` (single `choice` input `action`: `apply`/`destroy`, orchestrating `_reusable-terraform-oci.yml` and `_reusable-terraform-aws.yml` in parallel stages).
-  - `gitops-multicloud-bootstrap.yml` (direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-k8s-bootstrap.yml` in parallel for OKE and EKS).
+  - `infra-multicloud-lifecycle.yml` (single `choice` input `action`: `apply`/`destroy-finops`/`destroy-all`, orchestrating `_reusable-terraform-oci.yml` and `_reusable-terraform-aws.yml` in parallel stages).
+  - `gitops-multicloud-bootstrap.yml` (direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-k8s-bootstrap-oci.yml` and `_reusable-k8s-bootstrap-aws.yml` in parallel for OKE and EKS).
   - `dr-failover-and-chaos.yml` (single `choice` input `operation`: `smoke-apm`/`chaos-self-healing`/`failover-eks-to-oke`, plus `repository_dispatch` for Alertmanager self-healing, orchestrating `_reusable-smoke-validation.yml`).
 
 ## 6. TESTING, VALIDATION AND WORKFLOW

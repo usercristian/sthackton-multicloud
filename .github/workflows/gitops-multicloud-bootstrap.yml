@@ -13,21 +13,17 @@ concurrency:
 
 jobs:
   bootstrap-oke:
-    name: Bootstrap OCI OKE
-    uses: ./.github/workflows/_reusable-k8s-bootstrap.yml
-    with:
-      target: oke
+    name: OCI OKE
+    uses: ./.github/workflows/_reusable-k8s-bootstrap-oci.yml
     secrets: inherit
 
   bootstrap-eks:
-    name: Bootstrap AWS EKS
-    uses: ./.github/workflows/_reusable-k8s-bootstrap.yml
-    with:
-      target: eks
+    name: AWS EKS
+    uses: ./.github/workflows/_reusable-k8s-bootstrap-aws.yml
     secrets: inherit
 
-  execution-summary:
-    name: Resumo consolidado de bootstrap
+  summary:
+    name: Resumo GitOps
     if: always()
     needs: [bootstrap-oke, bootstrap-eks]
     runs-on: ubuntu-latest
@@ -37,15 +33,20 @@ jobs:
         env:
           OKE_STATUS: ${{ needs['bootstrap-oke'].result }}
           EKS_STATUS: ${{ needs['bootstrap-eks'].result }}
+          OKE_ENDPOINT: ${{ needs['bootstrap-oke'].outputs.traefik_endpoint }}
+          EKS_ENDPOINT: ${{ needs['bootstrap-eks'].outputs.traefik_endpoint }}
+          OKE_TABLE_ACTION: ${{ needs['bootstrap-oke'].outputs.table_action }}
         run: |
           set -u
           {
             echo "## Resumo — Bootstrap GitOps Multicloud"
             echo
-            echo "| Cluster | Status |"
-            echo "|---|---|"
-            printf '| OCI OKE Warm Standby (`k8s/overlays/oci-prod`) | `%s` |\n' "${OKE_STATUS:-ignorado}"
-            printf '| AWS EKS Primary (`k8s/overlays/aws-primary`) | `%s` |\n' "${EKS_STATUS:-ignorado}"
+            echo "| Cluster | Status | Endpoint Traefik |"
+            echo "|---|---|---|"
+            printf '| OCI OKE Warm Standby (`k8s/overlays/oci-prod`) | `%s` (DynamoDB: `%s`) | `%s` |\n' \
+              "${OKE_STATUS:-ignorado}" "${OKE_TABLE_ACTION:-n/a}" "${OKE_ENDPOINT:-aguardando LB}"
+            printf '| AWS EKS Primary (`k8s/overlays/aws-primary`) | `%s` | `%s` |\n' \
+              "${EKS_STATUS:-ignorado}" "${EKS_ENDPOINT:-aguardando LB}"
             echo
             echo "Ambos os bootstraps são executados em paralelo sem inputs manuais; nenhuma credencial ou senha foi exposta."
           } >> "${GITHUB_STEP_SUMMARY}"

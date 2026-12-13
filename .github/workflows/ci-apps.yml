@@ -50,6 +50,8 @@ jobs:
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -109,6 +111,8 @@ jobs:
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Criar configuração local de teste
         run: cp .env.example .env
@@ -140,6 +144,8 @@ jobs:
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Filtrar caminhos modificados
         id: filter
@@ -155,11 +161,15 @@ jobs:
               - 'services/volunteer-service/**'
             workflows:
               - '.github/workflows/**'
+            manifests:
+              - 'k8s/base/**'
+              - 'k8s/overlays/oci-prod/**'
+              - 'k8s/overlays/aws-primary/**'
 
       - name: Avaliar flags de execução por serviço
         id: eval
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 || "${{ steps.filter.outputs.workflows }}" == "true" ]]; then
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 || "${{ steps.filter.outputs.workflows }}" == "true" || "${{ steps.filter.outputs.manifests }}" == "true" ]]; then
             echo "donation=true" >> "$GITHUB_OUTPUT"
             echo "ngo=true" >> "$GITHUB_OUTPUT"
             echo "volunteer=true" >> "$GITHUB_OUTPUT"
@@ -240,6 +250,8 @@ jobs:
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Atualizar referências imutáveis GHCR (tag e digest) dos serviços publicados
         env:

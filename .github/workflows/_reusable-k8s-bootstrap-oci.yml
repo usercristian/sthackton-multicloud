@@ -1,43 +1,43 @@
-name: Reusable Kubernetes GitOps Bootstrap
+name: Reusable OCI OKE GitOps Bootstrap
 
 on:
   workflow_call:
-    inputs:
-      target:
-        description: "Cluster alvo do bootstrap (oke ou eks)"
-        required: true
-        type: string
+    outputs:
+      traefik_endpoint:
+        description: "Endpoint público do Load Balancer Traefik no OKE"
+        value: ${{ jobs.bootstrap.outputs.traefik_endpoint }}
+      table_action:
+        description: "Ação executada na tabela DynamoDB (validated ou created)"
+        value: ${{ jobs.bootstrap.outputs.table_action }}
     secrets:
       AWS_CREDENTIALS:
         required: true
       OCI_TENANCY_OCID:
-        required: false
+        required: true
       OCI_USER_OCID:
-        required: false
+        required: true
       OCI_FINGERPRINT:
-        required: false
+        required: true
       OCI_PRIVATE_KEY:
-        required: false
+        required: true
       OCI_COMPARTMENT_OCID:
-        required: false
+        required: true
       DD_API_KEY:
         required: false
       GHCR_READ_TOKEN:
         required: false
-      POSTGRES_PASSWORD:
-        required: false
-      AWS_POSTGRES_PASSWORD:
-        required: false
 
 jobs:
-  bootstrap-oke:
-    name: Bootstrap GitOps no OKE (OCI Warm Standby)
-    if: inputs.target == 'oke'
+  bootstrap:
+    name: Bootstrap
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: read
+    outputs:
+      traefik_endpoint: ${{ steps.summary.outputs.traefik_endpoint }}
+      table_action: ${{ steps.aws-dynamodb.outputs.table_action }}
     env:
       OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
@@ -47,6 +47,8 @@ jobs:
       - name: Checkout do código
         id: checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
 
       - name: Preparar credenciais AWS unificadas
         id: aws-credentials
@@ -240,6 +242,29 @@ jobs:
             exit 1
           fi
 
+      - name: Validar manifestos GHCR do overlay oci-prod
+        id: validate-ghcr
+        env:
+          GHCR_USERNAME: ${{ github.repository_owner }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          GHCR_PULL_TOKEN="${GHCR_READ_TOKEN:-${GHCR_FALLBACK_TOKEN:-}}"
+          export GHCR_PULL_TOKEN
+          trap 'unset GHCR_PULL_TOKEN GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN' EXIT
+          python3 .github/scripts/resolve-ghcr-images.py \
+            --kustomization k8s/overlays/oci-prod/kustomization.yaml \
+            --username "${GHCR_USERNAME}" \
+            --output-json "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json"
+          if jq -e 'any(.[]; .status == "fallback")' "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json" >/dev/null 2>&1; then
+            echo "AVISO: k8s/overlays/oci-prod/kustomization.yaml no Git aponta para tag ausente no GHCR; como o ArgoCD reconcilia a partir do Git, execute ci-apps.yml para atualizar o overlay."
+            echo "ghcr_status=fallback-requer-ci-apps" >> "${GITHUB_OUTPUT}"
+          else
+            echo "ghcr_status=verificado" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Executar bootstrap GitOps no OKE
         id: bootstrap
         env:
@@ -337,6 +362,7 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
           BOOTSTRAP_STATUS: ${{ steps.bootstrap.outcome }}
+          GHCR_VALIDATION_STATUS: ${{ steps.validate-ghcr.outputs.ghcr_status }}
           AWS_DYNAMODB_STATUS: ${{ steps.aws-dynamodb.outcome }}
           AWS_TABLE_ACTION: ${{ steps.aws-dynamodb.outputs.table_action }}
           VAULT_ID: ${{ steps.vault-preflight.outputs.vault_id }}
@@ -348,13 +374,14 @@ jobs:
             TRAEFIK_ENDPOINT=$(kubectl -n traefik get service traefik -o json 2>/dev/null \
               | jq -r '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty' || true)
           fi
+          echo "traefik_endpoint=${TRAEFIK_ENDPOINT}" >> "${GITHUB_OUTPUT}"
           {
             echo "### Bootstrap GitOps — OCI OKE Warm Standby"
             echo
             echo "| Item | Status |"
             echo "|---|---|"
-            printf '| Job bootstrap-oke | `%s` |\n' "${JOB_STATUS}"
-            printf '| Bootstrap ArgoCD/Traefik/Secrets | `%s` |\n' "${BOOTSTRAP_STATUS:-ignorado}"
+            printf '| Job OCI OKE / Bootstrap | `%s` |\n' "${JOB_STATUS}"
+            printf '| Bootstrap ArgoCD/Traefik/Secrets | `%s` (GHCR: `%s`) |\n' "${BOOTSTRAP_STATUS:-ignorado}" "${GHCR_VALIDATION_STATUS:-n/a}"
             printf '| Credenciais AWS e DynamoDB | `%s` (tabela: `%s`) |\n' "${AWS_DYNAMODB_STATUS:-ignorado}" "${AWS_TABLE_ACTION:-n/a}"
             printf '| Endpoint Traefik OKE | `%s` |\n' "${TRAEFIK_ENDPOINT:-aguardando LB}"
             printf '| OCI Vault ID | `%s` |\n' "${VAULT_ID:-n/a}"
@@ -375,6 +402,7 @@ jobs:
               "${HOME}/.oci/oci_api_key.pem" \
               "${HOME}/.kube/config" \
               "${RUNNER_TEMP}/aws-credentials" \
+              "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json" \
               "${RUNNER_TEMP}/oke-bootstrap-sl-source.json" \
               "${RUNNER_TEMP}/oke-bootstrap-sl-current.json" \
               "${RUNNER_TEMP}/oke-bootstrap-sl-update.json"
@@ -413,298 +441,3 @@ jobs:
             echo "ERRO: Falha ao revogar regra temporária TCP/6443." >&2
             exit 1
           fi
-
-  bootstrap-eks:
-    name: Bootstrap GitOps no EKS (AWS Primary)
-    if: inputs.target == 'eks'
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      packages: read
-    env:
-      AWS_REGION: us-east-1
-      AWS_DEFAULT_REGION: us-east-1
-      OCI_CLI_REGION: sa-saopaulo-1
-      AWS_POSTGRES_PORT: "5432"
-      AWS_POSTGRES_USER: solidaryadmin
-      GHCR_USERNAME: ${{ github.repository_owner }}
-      DD_SITE: datadoghq.com
-    steps:
-      - name: Checkout do código
-        id: checkout
-        uses: actions/checkout@v4
-
-      - name: Preparar credenciais AWS unificadas
-        id: aws-credentials
-        env:
-          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
-        run: |
-          set -euo pipefail
-          set +x
-          python3 .github/scripts/prepare-aws-credentials.py
-
-      - name: Autodescoberta do cluster EKS e da réplica PostgreSQL 15
-        id: discover
-        run: |
-          set -euo pipefail
-          set +x
-          python3 .github/scripts/discover-aws-context.py \
-            --mode eks-bootstrap \
-            --region "${AWS_REGION}"
-
-      - name: Setup kubectl
-        uses: azure/setup-kubectl@v4
-        with:
-          version: v1.32.2
-
-      - name: Setup Helm
-        uses: azure/setup-helm@v4
-        with:
-          version: v3.16.4
-
-      - name: Setup Go para Kustomize
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: services/donation-service/go.mod
-
-      - name: Instalar Kustomize
-        run: |
-          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
-          go install sigs.k8s.io/kustomize/kustomize/v5@v5.6.0
-
-      - name: Configurar kubeconfig no EKS e validar nós Ready
-        id: eks-access
-        run: |
-          set -euo pipefail
-          set +x
-          mkdir -p "${HOME}/.kube"
-          chmod 700 "${HOME}/.kube"
-          aws eks update-kubeconfig \
-            --region "${AWS_REGION}" \
-            --name "${EKS_CLUSTER_NAME}" \
-            --kubeconfig "${HOME}/.kube/config" >/dev/null
-          chmod 600 "${HOME}/.kube/config"
-
-          API_READY=0
-          for attempt in $(seq 1 30); do
-            if kubectl get --raw='/readyz' >/dev/null 2>&1; then
-              API_READY=1
-              break
-            fi
-            sleep 5
-          done
-          if [[ "${API_READY}" -ne 1 ]]; then
-            echo "ERRO: API do EKS não ficou pronta em 150 segundos." >&2
-            exit 1
-          fi
-          kubectl wait --for=condition=Ready nodes --all --timeout=180s
-          NODE_COUNT=$(kubectl get nodes --no-headers | wc -l | tr -d '[:space:]')
-          echo "node_count=${NODE_COUNT}" >> "${GITHUB_OUTPUT}"
-
-      - name: Instalar Traefik via Helm (Classic Load Balancer in-tree)
-        id: install-traefik
-        run: |
-          set -euo pipefail
-          helm repo add traefik https://traefik.github.io/charts --force-update
-          helm repo update
-          helm upgrade --install traefik traefik/traefik \
-            --version 43.0.0 \
-            --namespace traefik \
-            --create-namespace \
-            --set deployment.replicas=1 \
-            --set resources.requests.cpu=100m \
-            --set resources.requests.memory=128Mi \
-            --set resources.limits.cpu=250m \
-            --set resources.limits.memory=256Mi \
-            --wait \
-            --timeout 5m
-
-      - name: Sincronizar Secrets no namespace solidarytech
-        id: sync-secrets
-        env:
-          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
-          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          POSTGRES_PASSWORD_SECRET: ${{ secrets.POSTGRES_PASSWORD }}
-          AWS_POSTGRES_PASSWORD_SECRET: ${{ secrets.AWS_POSTGRES_PASSWORD }}
-          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
-          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
-          OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
-          DD_API_KEY: ${{ secrets.DD_API_KEY }}
-        run: |
-          set -euo pipefail
-          set +x
-
-          AWS_CREDS_ENV_FILE=""
-          OCI_TMP_DIR=""
-          cleanup() {
-            unset GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN
-            unset POSTGRES_PASSWORD_SECRET AWS_POSTGRES_PASSWORD_SECRET RESOLVED_DB_PASSWORD
-            unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
-            unset OCI_CLI_KEY_CONTENT DD_API_KEY
-            [[ -n "${AWS_CREDS_ENV_FILE}" ]] && rm -f -- "${AWS_CREDS_ENV_FILE}"
-            [[ -n "${OCI_TMP_DIR}" ]] && rm -rf -- "${OCI_TMP_DIR}"
-          }
-          trap cleanup EXIT
-
-          kubectl create namespace solidarytech --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-
-          GHCR_PULL_TOKEN="${GHCR_READ_TOKEN:-}"
-          GHCR_TOKEN_SOURCE="GHCR_READ_TOKEN"
-          if [[ -z "${GHCR_PULL_TOKEN}" ]]; then
-            GHCR_PULL_TOKEN="${GHCR_FALLBACK_TOKEN:-}"
-            GHCR_TOKEN_SOURCE="GITHUB_TOKEN-ephemeral"
-          fi
-          kubectl create secret docker-registry ghcr-secret \
-            --namespace solidarytech \
-            --docker-server="ghcr.io" \
-            --docker-username="${GHCR_USERNAME}" \
-            --docker-password="${GHCR_PULL_TOKEN}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
-          kubectl -n solidarytech patch serviceaccount default \
-            -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' >/dev/null
-
-          RESOLVED_DB_PASSWORD=""
-          DB_PASSWORD_SOURCE=""
-          if [[ -n "${POSTGRES_PASSWORD_SECRET:-}" ]]; then
-            RESOLVED_DB_PASSWORD="${POSTGRES_PASSWORD_SECRET}"
-            DB_PASSWORD_SOURCE="GitHub-Secret-POSTGRES_PASSWORD"
-          elif [[ -n "${AWS_POSTGRES_PASSWORD_SECRET:-}" ]]; then
-            RESOLVED_DB_PASSWORD="${AWS_POSTGRES_PASSWORD_SECRET}"
-            DB_PASSWORD_SOURCE="GitHub-Secret-AWS_POSTGRES_PASSWORD"
-          elif [[ -n "${OCI_CLI_TENANCY:-}" && -n "${OCI_CLI_USER:-}" && \
-                  -n "${OCI_CLI_FINGERPRINT:-}" && -n "${OCI_CLI_KEY_CONTENT:-}" && \
-                  -n "${OCI_CLI_COMPARTMENT:-}" ]]; then
-            python3 -m pip install --quiet --disable-pip-version-check oci-cli
-            OCI_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/eks-oci-vault.XXXXXX")
-            chmod 700 "${OCI_TMP_DIR}"
-            umask 077
-            printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_TMP_DIR}/oci_api_key.pem"
-            printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
-              "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
-              "${OCI_CLI_REGION}" "${OCI_TMP_DIR}/oci_api_key.pem" > "${OCI_TMP_DIR}/config"
-            VAULT_ID=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
-              kms management vault list --compartment-id "${OCI_CLI_COMPARTMENT}" --all \
-              --query 'data[?"display-name"==`solidarytech-vault-prod` && "lifecycle-state"==`ACTIVE`] | [0].id' \
-              --raw-output)
-            if [[ -n "${VAULT_ID}" && "${VAULT_ID}" != "null" ]]; then
-              ENCODED_PW=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
-                secrets secret-bundle get-secret-bundle-by-name --vault-id "${VAULT_ID}" \
-                --secret-name "solidarytech-postgres-password" --stage CURRENT \
-                --query 'data."secret-bundle-content".content' --raw-output)
-              if [[ -n "${ENCODED_PW}" && "${ENCODED_PW}" != "null" ]]; then
-                RESOLVED_DB_PASSWORD=$(printf '%s' "${ENCODED_PW}" | base64 --decode)
-                printf '::add-mask::%s\n' "${RESOLVED_DB_PASSWORD}"
-                DB_PASSWORD_SOURCE="OCI-Vault-solidarytech-postgres-password"
-              fi
-            fi
-          fi
-          if [[ -z "${RESOLVED_DB_PASSWORD}" ]]; then
-            echo "ERRO: Senha PostgreSQL não localizada no OCI Vault nem em POSTGRES_PASSWORD / AWS_POSTGRES_PASSWORD." >&2
-            exit 1
-          fi
-
-          DB_PASSWORD_URLENCODED=$(RESOLVED_DB_PASSWORD="${RESOLVED_DB_PASSWORD}" python3 -c \
-            'import os; from urllib.parse import quote; print(quote(os.environ["RESOLVED_DB_PASSWORD"], safe=""))')
-          NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${AWS_POSTGRES_REPLICA_HOST}:${AWS_POSTGRES_PORT}/ngos?sslmode=require"
-          DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${AWS_POSTGRES_REPLICA_HOST}:${AWS_POSTGRES_PORT}/donations?sslmode=require"
-
-          kubectl create secret generic solidarytech-db-secret \
-            --namespace solidarytech \
-            --from-literal="POSTGRES_HOST=${AWS_POSTGRES_REPLICA_HOST}" \
-            --from-literal="POSTGRES_PORT=${AWS_POSTGRES_PORT}" \
-            --from-literal="POSTGRES_USER=${AWS_POSTGRES_USER}" \
-            --from-literal="POSTGRES_PASSWORD=${RESOLVED_DB_PASSWORD}" \
-            --from-literal="NGO_DATABASE_URL=${NGO_DATABASE_URL}" \
-            --from-literal="DONATION_DATABASE_URL=${DONATION_DATABASE_URL}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
-
-          umask 077
-          AWS_CREDS_ENV_FILE=$(mktemp "${RUNNER_TEMP}/eks-aws-creds.XXXXXX")
-          {
-            printf 'AWS_ACCESS_KEY_ID=%s\n' "${AWS_ACCESS_KEY_ID}"
-            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "${AWS_SECRET_ACCESS_KEY}"
-            [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'AWS_SESSION_TOKEN=%s\n' "${AWS_SESSION_TOKEN}"
-          } > "${AWS_CREDS_ENV_FILE}"
-          chmod 600 "${AWS_CREDS_ENV_FILE}"
-          kubectl create secret generic solidarytech-aws-credentials \
-            --namespace solidarytech \
-            --from-env-file="${AWS_CREDS_ENV_FILE}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
-
-          DD_SECRET_STATUS="não alterado (DD_API_KEY ausente)"
-          if [[ -n "${DD_API_KEY:-}" ]]; then
-            kubectl create secret generic datadog-secret \
-              --namespace solidarytech \
-              --from-literal="api-key=${DD_API_KEY}" \
-              --from-literal="site=${DD_SITE}" \
-              --dry-run=client \
-              -o yaml | kubectl apply -f - >/dev/null
-            DD_SECRET_STATUS="sincronizado (site=${DD_SITE})"
-          fi
-
-          {
-            echo "ghcr_token_source=${GHCR_TOKEN_SOURCE}"
-            echo "db_password_source=${DB_PASSWORD_SOURCE}"
-            echo "dd_secret_status=${DD_SECRET_STATUS}"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Aplicar overlay k8s/overlays/aws-primary e aguardar rollouts
-        id: apply-overlay
-        run: |
-          set -euo pipefail
-          kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone | kubectl apply -f -
-          for deploy in ngo-service donation-service volunteer-service otel-collector; do
-            if ! kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s; then
-              echo "ERRO: Rollout de deployment/${deploy} no EKS excedeu o tempo limite (300s)." >&2
-              if [[ "${deploy}" == "otel-collector" ]]; then
-                kubectl -n solidarytech describe pods -l "app.kubernetes.io/name=${deploy}" || true
-              else
-                kubectl -n solidarytech describe pods -l "app=${deploy}" || true
-              fi
-              kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
-              exit 1
-            fi
-          done
-
-      - name: Gerar sumário do bootstrap EKS
-        if: always()
-        env:
-          JOB_STATUS: ${{ job.status }}
-          MASKED_ACCOUNT: ${{ steps.discover.outputs.masked_account }}
-          DISCOVERED_CLUSTER: ${{ steps.discover.outputs.cluster_name }}
-          DISCOVERED_PG_HOST: ${{ steps.discover.outputs.postgres_replica_host }}
-          NODE_COUNT: ${{ steps.eks-access.outputs.node_count }}
-          GHCR_SOURCE: ${{ steps.sync-secrets.outputs.ghcr_token_source }}
-          DB_PW_SOURCE: ${{ steps.sync-secrets.outputs.db_password_source }}
-          DD_STATUS: ${{ steps.sync-secrets.outputs.dd_secret_status }}
-        run: |
-          set -u
-          set +x
-          LB_ENDPOINT="aguardando Classic Load Balancer"
-          if [[ -f "${HOME}/.kube/config" ]]; then
-            FOUND=$(kubectl -n traefik get service traefik -o json 2>/dev/null \
-              | jq -r '[.status.loadBalancer.ingress[]? | (.hostname // .ip // empty)][0] // empty' || true)
-            [[ -n "${FOUND}" ]] && LB_ENDPOINT="${FOUND}"
-          fi
-          {
-            echo "### Bootstrap GitOps — AWS EKS Primary"
-            echo
-            echo "| Item | Status / Detalhes |"
-            echo "|---|---|"
-            printf '| Job bootstrap-eks | `%s` (conta `%s`) |\n' "${JOB_STATUS}" "${MASKED_ACCOUNT:-n/a}"
-            printf '| Cluster EKS | `%s` (`%s` nó(s)) |\n' "${DISCOVERED_CLUSTER:-n/a}" "${NODE_COUNT:-0}"
-            printf '| Réplica PostgreSQL 15 | `%s` (origem senha: `%s`) |\n' "${DISCOVERED_PG_HOST:-n/a}" "${DB_PW_SOURCE:-n/a}"
-            printf '| Endpoint Traefik Classic LB | `%s` |\n' "${LB_ENDPOINT}"
-            printf '| GHCR / Datadog | `%s` / %s |\n' "${GHCR_SOURCE:-n/a}" "${DD_STATUS:-n/a}"
-            echo
-          } >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Limpar credenciais temporárias do runner
-        if: always()
-        run: rm -f -- "${RUNNER_TEMP}/aws-credentials" "${HOME}/.kube/config"
