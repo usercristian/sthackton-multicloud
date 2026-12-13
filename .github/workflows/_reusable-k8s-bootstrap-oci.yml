@@ -429,6 +429,39 @@ jobs:
             >"${TABLE_JSON_FILE}" 2>"${ERROR_FILE}"; then
             fail "$(classify_aws_error)" "A tabela DynamoDB não pôde ser validada após aguardar disponibilidade."
           fi
+          TABLE_KEY_SCHEMA=$(jq -c '.Table.KeySchema // []' "${TABLE_JSON_FILE}")
+          TABLE_BILLING_MODE=$(jq -r '.Table.BillingModeSummary.BillingMode // empty' "${TABLE_JSON_FILE}")
+          TABLE_BILLING_MODE_DIAGNOSTIC="${TABLE_BILLING_MODE:-PROVISIONED (BillingModeSummary ausente)}"
+          if ! jq -e '
+            (.Table.KeySchema | length) == 1 and
+            any(.Table.KeySchema[]; .AttributeName == "id" and .KeyType == "HASH") and
+            any(.Table.AttributeDefinitions[]; .AttributeName == "id" and .AttributeType == "S")
+          ' "${TABLE_JSON_FILE}" >/dev/null 2>&1; then
+            echo "Tabela incompatível: KeySchema=${TABLE_KEY_SCHEMA}; BillingMode=${TABLE_BILLING_MODE_DIAGNOSTIC}." >&2
+            fail table_schema_incompatible "A chave da tabela não corresponde ao contrato id/S."
+          fi
+          if [[ -z "${TABLE_BILLING_MODE}" || "${TABLE_BILLING_MODE}" == "PROVISIONED" ]]; then
+            echo "Tabela id/S encontrada com BillingMode=${TABLE_BILLING_MODE_DIAGNOSTIC}; atualizando para PAY_PER_REQUEST. KeySchema=${TABLE_KEY_SCHEMA}."
+            if ! aws dynamodb update-table --table-name "${TABLE_NAME}" \
+              --billing-mode PAY_PER_REQUEST --region "${EXPECTED_AWS_REGION}" \
+              >/dev/null 2>"${ERROR_FILE}"; then
+              fail "$(classify_aws_error)" "Não foi possível atualizar o BillingMode para PAY_PER_REQUEST."
+            fi
+            TABLE_ACTION="${TABLE_ACTION}_billing_mode_updated"
+            if ! aws dynamodb wait table-exists --table-name "${TABLE_NAME}" \
+              --region "${EXPECTED_AWS_REGION}" >/dev/null 2>"${ERROR_FILE}"; then
+              WAIT_FAILURE=$(classify_aws_error)
+              [[ "${WAIT_FAILURE}" != "aws_request_failed" ]] || WAIT_FAILURE="communication_failed"
+              fail "${WAIT_FAILURE}" "A tabela não voltou ao estado ACTIVE após atualizar o BillingMode."
+            fi
+            if ! aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${EXPECTED_AWS_REGION}" --output json \
+              >"${TABLE_JSON_FILE}" 2>"${ERROR_FILE}"; then
+              fail "$(classify_aws_error)" "A tabela DynamoDB não pôde ser validada após atualizar o BillingMode."
+            fi
+            TABLE_KEY_SCHEMA=$(jq -c '.Table.KeySchema // []' "${TABLE_JSON_FILE}")
+            TABLE_BILLING_MODE=$(jq -r '.Table.BillingModeSummary.BillingMode // empty' "${TABLE_JSON_FILE}")
+            TABLE_BILLING_MODE_DIAGNOSTIC="${TABLE_BILLING_MODE:-PROVISIONED (BillingModeSummary ausente)}"
+          fi
           if ! jq -e '
             (.Table.KeySchema | length) == 1 and
             any(.Table.KeySchema[]; .AttributeName == "id" and .KeyType == "HASH") and
@@ -436,6 +469,7 @@ jobs:
             .Table.TableStatus == "ACTIVE" and
             .Table.BillingModeSummary.BillingMode == "PAY_PER_REQUEST"
           ' "${TABLE_JSON_FILE}" >/dev/null 2>&1; then
+            echo "Tabela ainda incompatível após validação: KeySchema=${TABLE_KEY_SCHEMA}; BillingMode=${TABLE_BILLING_MODE_DIAGNOSTIC}." >&2
             fail table_schema_incompatible "A tabela não corresponde ao contrato id/S com PAY_PER_REQUEST."
           fi
           TABLE_ARN=$(jq -r '.Table.TableArn // empty' "${TABLE_JSON_FILE}")
