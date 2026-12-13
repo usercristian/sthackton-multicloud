@@ -23,7 +23,40 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const shutdownTimeout = 10 * time.Second
+const (
+	shutdownTimeout      = 10 * time.Second
+	dbPingTimeout        = 5 * time.Second
+	dbQueryTimeout       = 10 * time.Second
+	dbStartupMaxAttempts = 5
+	dbStartupBaseBackoff = 2 * time.Second
+)
+
+func pingWithRetry(ctx context.Context, ping func(context.Context) error, maxAttempts int, baseDelay time.Duration) error {
+	var lastErr error
+	delay := baseDelay
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		pingCtx, cancel := context.WithTimeout(ctx, dbPingTimeout)
+		lastErr = ping(pingCtx)
+		cancel()
+		if lastErr == nil {
+			return nil
+		}
+		if attempt == maxAttempts {
+			break
+		}
+		slog.Warn("Falha ao conectar ao PostgreSQL; tentando novamente.",
+			"attempt", attempt, "max_attempts", maxAttempts, "backoff_seconds", int(delay.Seconds()))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		delay *= 2
+	}
+	return lastErr
+}
 
 type Donation struct {
 	ID        int       `json:"id"`
@@ -85,10 +118,14 @@ func run(ctx context.Context) error {
 	}
 
 	db, err := sql.Open("pgx", dbURL)
-	if err == nil {
-		err = db.PingContext(ctx)
-	}
 	if err != nil {
+		return errors.New("erro ao abrir conexão com o banco de dados")
+	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	if err = pingWithRetry(ctx, db.PingContext, dbStartupMaxAttempts, dbStartupBaseBackoff); err != nil {
+		_ = db.Close()
 		return errors.New("erro ao conectar ao banco de dados")
 	}
 	defer db.Close()
@@ -109,6 +146,8 @@ func run(ctx context.Context) error {
 		Addr:              ":" + port,
 		Handler:           newHandler(app),
 		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	serverErr := make(chan error, 1)
@@ -168,7 +207,9 @@ func (a *App) DonationHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		d.Status = "APPROVED" // Simulação de gateway de pagamento
-		err := a.DB.QueryRowContext(ctx,
+		queryCtx, cancel := context.WithTimeout(ctx, dbQueryTimeout)
+		defer cancel()
+		err := a.DB.QueryRowContext(queryCtx,
 			"INSERT INTO donations (ngo_id, amount, donor_name, status) VALUES ($1, $2, $3, $4) RETURNING id, created_at",
 			d.NgoID, d.Amount, d.DonorName, d.Status,
 		).Scan(&d.ID, &d.CreatedAt)
@@ -197,7 +238,9 @@ func (a *App) DonationHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodGet {
-		rows, err := a.DB.QueryContext(ctx, "SELECT id, ngo_id, amount, donor_name, status, created_at FROM donations ORDER BY id DESC")
+		queryCtx, cancel := context.WithTimeout(ctx, dbQueryTimeout)
+		defer cancel()
+		rows, err := a.DB.QueryContext(queryCtx, "SELECT id, ngo_id, amount, donor_name, status, created_at FROM donations ORDER BY id DESC")
 		if err != nil {
 			slog.ErrorContext(ctx, "Erro ao consultar doações.", "error", err)
 			http.Error(w, `{"error":"Erro interno"}`, http.StatusInternalServerError)

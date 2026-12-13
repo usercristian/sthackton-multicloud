@@ -435,7 +435,59 @@ class DiscoverAwsContextTests(unittest.TestCase):
         self.assertEqual(env_vars["EKS_CLUSTER_NAME"], "solidarytech-eks-primary")
         self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_HOST"], "10.20.1.25")
         self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_PUBLIC_IP"], "203.0.113.10")
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_INSTANCE_ID"], "i-0123456789abcdef0")
         self.assertEqual(outputs["postgres_replica_instance_id"], "i-0123456789abcdef0")
+        self.assertTrue(all(self.ACCOUNT_ID not in line for line in logs))
+
+    def test_eks_bootstrap_discovers_stopped_postgres_replica_with_sg_and_vpc(self):
+        def fake_runner(cmd, *, allow_failure=False):
+            if cmd[:3] == ["aws", "sts", "get-caller-identity"]:
+                return self._sts_response()
+            if cmd[:3] == ["aws", "iam", "get-role"]:
+                return None
+            if cmd[:3] == ["aws", "eks", "list-clusters"]:
+                return {"clusters": ["solidarytech-eks-primary"]}
+            if cmd[:3] == ["aws", "eks", "describe-cluster"]:
+                return {
+                    "cluster": {
+                        "name": "solidarytech-eks-primary",
+                        "status": "ACTIVE",
+                        "endpoint": "https://example.eks.us-east-1.amazonaws.com",
+                        "tags": {"Project": "SolidaryTech"},
+                    }
+                }
+            if cmd[:3] == ["aws", "ec2", "describe-instances"]:
+                return {
+                    "Reservations": [
+                        {
+                            "Instances": [
+                                {
+                                    "InstanceId": "i-0stoppedreplica001",
+                                    "State": {"Name": "stopped"},
+                                    "PrivateIpAddress": "10.20.1.40",
+                                    "VpcId": "vpc-0data123",
+                                    "SecurityGroups": [{"GroupId": "sg-0pgreplica"}],
+                                    "Tags": [
+                                        {"Key": "Project", "Value": "SolidaryTech"},
+                                        {"Key": "Name", "Value": "solidarytech-aws-pg-replica"},
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            raise AssertionError(f"Comando inesperado: {cmd}")
+
+        env_vars, outputs, logs = discover.run_discovery(
+            mode="eks-bootstrap",
+            region="us-east-1",
+            runner=fake_runner,
+        )
+
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_STATE"], "stopped")
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_SG_ID"], "sg-0pgreplica")
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_VPC_ID"], "vpc-0data123")
+        self.assertEqual(outputs["postgres_replica_state"], "stopped")
         self.assertTrue(all(self.ACCOUNT_ID not in line for line in logs))
 
 

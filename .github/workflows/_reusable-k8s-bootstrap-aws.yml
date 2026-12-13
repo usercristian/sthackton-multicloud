@@ -75,6 +75,96 @@ jobs:
             --mode eks-bootstrap \
             --region "${AWS_REGION}"
 
+      - name: Garantir réplica PostgreSQL 15 ativa e TCP/5432 liberado na VPC
+        id: ensure-postgres-replica
+        run: |
+          set -euo pipefail
+          set +x
+
+          # 1. Iniciar instância EC2 da réplica PostgreSQL caso tenha parado após expiração de 4h do Learner Lab
+          if [[ "${AWS_POSTGRES_REPLICA_STATE:-}" == "stopping" ]]; then
+            echo "Instância EC2 da réplica PostgreSQL '${AWS_POSTGRES_REPLICA_INSTANCE_ID}' está stopping; aguardando stopped..."
+            aws ec2 wait instance-stopped \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}"
+            AWS_POSTGRES_REPLICA_STATE="stopped"
+          fi
+          if [[ "${AWS_POSTGRES_REPLICA_STATE:-}" == "stopped" ]]; then
+            echo "Iniciando instância EC2 da réplica PostgreSQL '${AWS_POSTGRES_REPLICA_INSTANCE_ID}'..."
+            aws ec2 start-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" >/dev/null
+            aws ec2 wait instance-running \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}"
+            REFRESHED_IP=$(aws ec2 describe-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --query 'Reservations[0].Instances[0].PrivateIpAddress' \
+              --output text)
+            if [[ -n "${REFRESHED_IP}" && "${REFRESHED_IP}" != "None" ]]; then
+              echo "AWS_POSTGRES_REPLICA_HOST=${REFRESHED_IP}" >> "${GITHUB_ENV}"
+            fi
+            echo "Instância EC2 da réplica PostgreSQL iniciada e running."
+          fi
+
+          # 2. Garantir regra idempotente TCP/5432 para todo o CIDR da VPC no Security Group da réplica
+          VPC_CIDR="10.20.0.0/16"
+          if [[ -n "${AWS_POSTGRES_REPLICA_VPC_ID:-}" ]]; then
+            FOUND_CIDR=$(aws ec2 describe-vpcs \
+              --region "${AWS_REGION}" \
+              --vpc-ids "${AWS_POSTGRES_REPLICA_VPC_ID}" \
+              --query 'Vpcs[0].CidrBlock' \
+              --output text 2>/dev/null || true)
+            if [[ -n "${FOUND_CIDR}" && "${FOUND_CIDR}" != "None" ]]; then
+              VPC_CIDR="${FOUND_CIDR}"
+            fi
+          fi
+          if [[ -n "${AWS_POSTGRES_REPLICA_SG_ID:-}" ]]; then
+            set +e
+            SG_OUT=$(aws ec2 authorize-security-group-ingress \
+              --region "${AWS_REGION}" \
+              --group-id "${AWS_POSTGRES_REPLICA_SG_ID}" \
+              --protocol tcp \
+              --port 5432 \
+              --cidr "${VPC_CIDR}" 2>&1)
+            SG_RC=$?
+            set -e
+            if [[ "${SG_RC}" -eq 0 ]]; then
+              echo "Regra TCP/5432 para ${VPC_CIDR} autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+            elif grep -q "InvalidPermission.Duplicate" <<<"${SG_OUT}"; then
+              echo "Regra TCP/5432 para ${VPC_CIDR} já estava autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+            else
+              echo "Aviso: Não foi possível atualizar Security Group '${AWS_POSTGRES_REPLICA_SG_ID}': ${SG_OUT}" >&2
+            fi
+          fi
+
+          # 3. Se SSM agent estiver online, garantir serviço postgresql ativo e escutando em 5432
+          SSM_PING=$(aws ssm describe-instance-information \
+            --region "${AWS_REGION}" \
+            --filters "Key=InstanceIds,Values=${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --query 'InstanceInformationList[0].PingStatus' \
+            --output text 2>/dev/null || true)
+          if [[ "${SSM_PING}" == "Online" ]]; then
+            echo "SSM online na réplica PostgreSQL; validando serviço postgresql e porta 5432..."
+            CMD_ID=$(aws ssm send-command \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --document-name "AWS-RunShellScript" \
+              --parameters 'commands=["systemctl enable --now postgresql","pg_isready -h 127.0.0.1 -p 5432"]' \
+              --query 'Command.CommandId' \
+              --output text 2>/dev/null || true)
+            if [[ -n "${CMD_ID}" && "${CMD_ID}" != "None" ]]; then
+              aws ssm wait command-executed \
+                --region "${AWS_REGION}" \
+                --command-id "${CMD_ID}" \
+                --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" 2>/dev/null || \
+                echo "Aviso: Verificação SSM do PostgreSQL retornou alerta; validação TCP será feita a partir do EKS."
+            fi
+          else
+            echo "SSM agent indisponível na réplica PostgreSQL (status=${SSM_PING:-offline}); porta 5432 será validada a partir do EKS."
+          fi
+
       - name: Setup kubectl
         uses: azure/setup-kubectl@v4
         with:
@@ -164,6 +254,7 @@ jobs:
             ' <<<"${NODES_JSON}"
           )
           DELETED_GHOSTS=0
+          STUCK_RUNNING_INSTANCES=()
           for entry in "${UNKNOWN_NODES[@]}"; do
             [[ -z "${entry}" ]] && continue
             IFS=$'\t' read -r NODE_NAME PROVIDER_ID <<<"${entry}"
@@ -183,10 +274,44 @@ jobs:
               echo "Removendo nó fantasma '${NODE_NAME}' (EC2 '${INSTANCE_ID}' em estado '${INSTANCE_STATE:-not-found}')."
               kubectl delete node "${NODE_NAME}" --ignore-not-found
               DELETED_GHOSTS=$((DELETED_GHOSTS + 1))
-            else
+            elif [[ "${INSTANCE_STATE}" == "running" ]]; then
+              JUST_STARTED=0
+              for started_id in "${STOPPED_INSTANCES[@]}"; do
+                [[ "${started_id}" == "${INSTANCE_ID}" ]] && JUST_STARTED=1
+              done
+              if [[ "${JUST_STARTED}" -eq 0 ]]; then
+                STUCK_RUNNING_INSTANCES+=("${INSTANCE_ID}")
+              fi
               echo "Nó '${NODE_NAME}' em estado Unknown corresponde à instância EC2 '${INSTANCE_ID}' (${INSTANCE_STATE}); aguardando kubelet."
+            else
+              echo "Nó '${NODE_NAME}' em estado Unknown corresponde à instância EC2 '${INSTANCE_ID}' (${INSTANCE_STATE}); aguardando transição."
             fi
           done
+
+          # 2b. Se algum nó preso em Unknown já estava running antes desta execução, aguarda 30s e reinicia a EC2 se continuar Unknown
+          if [[ "${#STUCK_RUNNING_INSTANCES[@]}" -gt 0 ]]; then
+            sleep 30
+            REBOOT_IDS=()
+            for inst_id in "${STUCK_RUNNING_INSTANCES[@]}"; do
+              STILL_UNKNOWN=$(kubectl get nodes -o json | jq -r --arg id "${inst_id}" '
+                [.items[]
+                  | select((.spec.providerID // "") | endswith("/" + $id))
+                  | select(
+                      any(.status.conditions[]?; .type == "Ready" and (.status == "Unknown" or .reason == "NodeStatusUnknown"))
+                      or any(.spec.taints[]?; .key == "node.kubernetes.io/unreachable")
+                    )
+                ] | length
+              ')
+              if [[ "${STILL_UNKNOWN:-0}" -gt 0 ]]; then
+                REBOOT_IDS+=("${inst_id}")
+              fi
+            done
+            if [[ "${#REBOOT_IDS[@]}" -gt 0 ]]; then
+              echo "Reiniciando ${#REBOOT_IDS[@]} instância(s) EC2 presa(s) em NodeStatusUnknown..."
+              aws ec2 reboot-instances --region "${AWS_REGION}" --instance-ids "${REBOOT_IDS[@]}" >/dev/null
+              aws ec2 wait instance-status-ok --region "${AWS_REGION}" --instance-ids "${REBOOT_IDS[@]}" || true
+            fi
+          fi
 
           # 3. Aguardar Node Groups ficarem ACTIVE e todos os nós ativos atingirem Ready (timeout 360s)
           mapfile -t NODEGROUPS < <(
@@ -401,6 +526,61 @@ jobs:
             --update-kustomization \
             --output-json "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json"
 
+      - name: Validar conectividade TCP/5432 do EKS até a réplica PostgreSQL 15
+        id: probe-postgres-port
+        run: |
+          set -euo pipefail
+          set +x
+          check_pg_port() {
+            kubectl -n solidarytech run "pg-port-check-${GITHUB_RUN_ID}-$RANDOM" \
+              --rm -i --restart=Never \
+              --image=docker.io/library/busybox:1.36 \
+              --command -- nc -z -w 5 "${AWS_POSTGRES_REPLICA_HOST}" "${AWS_POSTGRES_PORT}" >/dev/null 2>&1
+          }
+          if check_pg_port; then
+            echo "Conectividade TCP/${AWS_POSTGRES_PORT} confirmada entre EKS e réplica PostgreSQL (${AWS_POSTGRES_REPLICA_HOST})."
+            exit 0
+          fi
+
+          echo "Aviso: Porta ${AWS_POSTGRES_PORT} inacessível em ${AWS_POSTGRES_REPLICA_HOST}; tentando recuperação automática da réplica PostgreSQL..."
+          SSM_PING=$(aws ssm describe-instance-information \
+            --region "${AWS_REGION}" \
+            --filters "Key=InstanceIds,Values=${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --query 'InstanceInformationList[0].PingStatus' \
+            --output text 2>/dev/null || true)
+          if [[ "${SSM_PING}" == "Online" ]]; then
+            CMD_ID=$(aws ssm send-command \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --document-name "AWS-RunShellScript" \
+              --parameters 'commands=["systemctl enable --now postgresql","systemctl restart postgresql","pg_isready -h 127.0.0.1 -p 5432"]' \
+              --query 'Command.CommandId' \
+              --output text 2>/dev/null || true)
+            if [[ -n "${CMD_ID}" && "${CMD_ID}" != "None" ]]; then
+              aws ssm wait command-executed \
+                --region "${AWS_REGION}" \
+                --command-id "${CMD_ID}" \
+                --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" 2>/dev/null || true
+            fi
+          else
+            aws ec2 reboot-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" >/dev/null
+            aws ec2 wait instance-status-ok \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" || true
+          fi
+
+          for attempt in $(seq 1 6); do
+            if check_pg_port; then
+              echo "Conectividade TCP/${AWS_POSTGRES_PORT} restaurada após recuperação (tentativa ${attempt}/6)."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "ERRO: Porta ${AWS_POSTGRES_PORT} da réplica PostgreSQL (${AWS_POSTGRES_REPLICA_HOST}) permanece inacessível a partir do EKS." >&2
+          exit 1
+
       - name: Aplicar overlay k8s/overlays/aws-primary e aguardar rollouts
         id: apply-overlay
         run: |
@@ -410,10 +590,13 @@ jobs:
             if ! kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s; then
               echo "ERRO: Rollout de deployment/${deploy} no EKS excedeu o tempo limite (300s)." >&2
               if [[ "${deploy}" == "otel-collector" ]]; then
-                kubectl -n solidarytech describe pods -l "app.kubernetes.io/name=${deploy}" || true
+                SELECTOR="app.kubernetes.io/name=${deploy}"
               else
-                kubectl -n solidarytech describe pods -l "app=${deploy}" || true
+                SELECTOR="app=${deploy}"
               fi
+              kubectl -n solidarytech describe pods -l "${SELECTOR}" || true
+              kubectl -n solidarytech logs -l "${SELECTOR}" --all-containers --tail=30 || true
+              kubectl -n solidarytech logs -l "${SELECTOR}" --all-containers --previous --tail=30 || true
               kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
               exit 1
             fi

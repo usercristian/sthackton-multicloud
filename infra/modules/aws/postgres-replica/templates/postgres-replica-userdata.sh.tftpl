@@ -112,17 +112,37 @@ EOF
 chown postgres:postgres "$${PG_CONF_DIR}/conf.d/99-solidarytech-replica.conf" "$${PG_CONF_DIR}/pg_hba.conf"
 chmod 640 "$${PG_CONF_DIR}/conf.d/99-solidarytech-replica.conf" "$${PG_CONF_DIR}/pg_hba.conf"
 
+systemctl enable postgresql
+systemctl enable postgresql@15-main || true
 systemctl restart postgresql
 
-# Cria bancos e tabelas com schema identico ao primario OCI (sem seed INSERTs para evitar
+for attempt in $(seq 1 20); do
+  if sudo -u postgres pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+sudo -u postgres pg_isready -h 127.0.0.1 -p 5432
+
+# Garante role aplicacional solidaryadmin (senha gerenciada fora do user_data) e cria
+# bancos/tabelas com schema identico ao primario OCI (sem seed INSERTs para evitar
 # conflito de chave primaria ou email UNIQUE durante o copy_data inicial da subscription).
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'solidaryadmin') THEN
+    CREATE ROLE solidaryadmin LOGIN;
+  END IF;
+END
+$$;
 SELECT 'CREATE DATABASE ngos'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'ngos')
 \gexec
 SELECT 'CREATE DATABASE donations'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'donations')
 \gexec
+GRANT ALL PRIVILEGES ON DATABASE ngos TO solidaryadmin;
+GRANT ALL PRIVILEGES ON DATABASE donations TO solidaryadmin;
 SQL
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d ngos <<'SQL'
@@ -134,6 +154,11 @@ CREATE TABLE IF NOT EXISTS ngos (
     city VARCHAR(100) NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+GRANT USAGE, CREATE ON SCHEMA public TO solidaryadmin;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO solidaryadmin;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO solidaryadmin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO solidaryadmin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO solidaryadmin;
 SQL
 
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d donations <<'SQL'
@@ -145,6 +170,11 @@ CREATE TABLE IF NOT EXISTS donations (
     status VARCHAR(20) NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+GRANT USAGE, CREATE ON SCHEMA public TO solidaryadmin;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO solidaryadmin;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO solidaryadmin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO solidaryadmin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO solidaryadmin;
 SQL
 
 # Mantem a replica protegida contra escritas acidentais ate a promocao controlada.

@@ -122,11 +122,31 @@ jobs:
           mkdir -m 700 -p "${HOME}/.oci"
           umask 077
           OCI_KEY_FILE="${RUNNER_TEMP}/self-healing-oci.pem"
-          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          OCI_CONFIG_FILE="${HOME}/.oci/config"
+          python3 - "${OCI_KEY_FILE}" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "").replace("\r\n", "\n").replace("\r", "\n")
+          if "\\n" in raw and "\n" not in raw.strip():
+              raw = raw.replace("\\n", "\n")
+          raw = raw.strip()
+          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", raw):
+              raise SystemExit("ERRO: Chave privada OCI inválida.")
+          fd = os.open(Path(sys.argv[1]), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as h:
+              os.fchmod(h.fileno(), 0o600)
+              h.write(raw + "\n")
+          PY
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
             "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
-            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${HOME}/.oci/config"
-          chmod 600 "${OCI_KEY_FILE}" "${HOME}/.oci/config"
+            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          chmod 600 "${OCI_KEY_FILE}" "${OCI_CONFIG_FILE}"
+          {
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_KEY_FILE=${OCI_KEY_FILE}"
+            echo "TF_VAR_private_key_path=${OCI_KEY_FILE}"
+          } >> "${GITHUB_ENV}"
           unset OCI_CLI_KEY_CONTENT
 
       - name: Obter OKE cluster ID (oci-k8s) e liberar TCP/6443
@@ -207,7 +227,7 @@ jobs:
           fi
 
           kubectl -n solidarytech rollout restart "deployment/${SERVICE}"
-          kubectl -n solidarytech rollout status "deployment/${SERVICE}" --timeout=180s
+          kubectl -n solidarytech rollout status "deployment/${SERVICE}" --timeout=300s
 
           SVC_PORT=$(kubectl -n solidarytech get service "${SERVICE}" -o jsonpath='{.spec.ports[0].port}')
           kubectl -n solidarytech port-forward --address 127.0.0.1 "service/${SERVICE}" "18080:${SVC_PORT}" \
@@ -323,11 +343,31 @@ jobs:
           mkdir -m 700 -p "${HOME}/.oci"
           umask 077
           OCI_KEY_FILE="${RUNNER_TEMP}/dr-prep-oci.pem"
-          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          OCI_CONFIG_FILE="${HOME}/.oci/config"
+          python3 - "${OCI_KEY_FILE}" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "").replace("\r\n", "\n").replace("\r", "\n")
+          if "\\n" in raw and "\n" not in raw.strip():
+              raw = raw.replace("\\n", "\n")
+          raw = raw.strip()
+          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", raw):
+              raise SystemExit("ERRO: Chave privada OCI inválida.")
+          fd = os.open(Path(sys.argv[1]), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as h:
+              os.fchmod(h.fileno(), 0o600)
+              h.write(raw + "\n")
+          PY
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
             "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
-            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${HOME}/.oci/config"
-          chmod 600 "${OCI_KEY_FILE}" "${HOME}/.oci/config"
+            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          chmod 600 "${OCI_KEY_FILE}" "${OCI_CONFIG_FILE}"
+          {
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_KEY_FILE=${OCI_KEY_FILE}"
+            echo "TF_VAR_private_key_path=${OCI_KEY_FILE}"
+          } >> "${GITHUB_ENV}"
           unset OCI_CLI_KEY_CONTENT
 
       - name: Ler OKE cluster ID (oci-k8s) e validar endpoint PostgreSQL (oci-data)
@@ -530,11 +570,25 @@ jobs:
           mkdir -m 700 -p "${HOME}/.oci"
           umask 077
           OCI_KEY_FILE="${RUNNER_TEMP}/chaos-oci.pem"
-          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          OCI_CONFIG_FILE="${HOME}/.oci/config"
+          python3 - "${OCI_KEY_FILE}" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "").replace("\r\n", "\n").replace("\r", "\n")
+          if "\\n" in raw and "\n" not in raw.strip():
+              raw = raw.replace("\\n", "\n")
+          raw = raw.strip()
+          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", raw):
+              raise SystemExit("ERRO: Chave privada OCI inválida.")
+          fd = os.open(Path(sys.argv[1]), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as h:
+              os.fchmod(h.fileno(), 0o600)
+              h.write(raw + "\n")
+          PY
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
             "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
-            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${HOME}/.oci/config"
-          chmod 600 "${OCI_KEY_FILE}" "${HOME}/.oci/config"
+            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          chmod 600 "${OCI_KEY_FILE}" "${OCI_CONFIG_FILE}"
           unset OCI_CLI_KEY_CONTENT
 
           RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || \
@@ -638,7 +692,7 @@ jobs:
         run: |
           set -euo pipefail
           kubectl -n solidarytech scale "deployment/${TARGET_SERVICE}" --replicas="${ORIGINAL_REPLICAS}"
-          kubectl -n solidarytech rollout status "deployment/${TARGET_SERVICE}" --timeout=180s
+          kubectl -n solidarytech rollout status "deployment/${TARGET_SERVICE}" --timeout=300s
           kubectl -n solidarytech annotate "deployment/${TARGET_SERVICE}" "solidarytech.org/chaos-restore-replicas-" || true
 
       - name: Revogar TCP/6443 e limpar credenciais

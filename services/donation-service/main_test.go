@@ -248,3 +248,23 @@ func TestCreateAndListDonations(t *testing.T) {
 		t.Fatalf("unexpected donation list: %#v", donations)
 	}
 }
+
+func TestPingWithRetrySucceedsAfterTransientFailures(t *testing.T) {
+	attempts := 0
+	err := pingWithRetry(context.Background(), func(ctx context.Context) error {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("expected ping context to carry a timeout deadline")
+		}
+		attempts++
+		if attempts < 3 {
+			return errors.New("database warming up")
+		}
+		return nil
+	}, 5, time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+}

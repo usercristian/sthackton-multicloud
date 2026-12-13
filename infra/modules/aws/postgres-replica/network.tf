@@ -4,7 +4,7 @@ data "aws_availability_zones" "available" {
 
 locals {
   selected_azs           = length(var.availability_zones) >= 2 ? var.availability_zones : slice(data.aws_availability_zones.available.names, 0, max(length(var.public_subnet_cidrs), length(var.private_subnet_cidrs)))
-  internal_allowed_cidrs = distinct(concat(var.public_subnet_cidrs, var.private_subnet_cidrs, var.eks_allowed_cidrs))
+  internal_allowed_cidrs = distinct(concat([var.vpc_cidr], var.public_subnet_cidrs, var.private_subnet_cidrs, var.eks_allowed_cidrs))
 }
 
 resource "aws_vpc" "data" {

@@ -217,11 +217,14 @@ def test_optional_dynamodb_endpoint_is_used(monkeypatch, memory_exporters):
         resource.return_value.Table.return_value = Mock()
         importlib.import_module("app")
 
-    resource.assert_called_once_with(
-        "dynamodb",
-        region_name="us-east-1",
-        endpoint_url="http://dynamodb-local:8000",
-    )
+    resource.assert_called_once()
+    args, kwargs = resource.call_args
+    assert args == ("dynamodb",)
+    assert kwargs["region_name"] == "us-east-1"
+    assert kwargs["endpoint_url"] == "http://dynamodb-local:8000"
+    assert kwargs["config"].connect_timeout == 5
+    assert kwargs["config"].read_timeout == 10
+    assert kwargs["config"].retries["max_attempts"] == 3
     sys.modules.pop("app", None)
 
 

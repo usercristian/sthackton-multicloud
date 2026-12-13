@@ -133,6 +133,10 @@ data:
           receivers: [otlp, datadog/connector]
           processors: [memory_limiter, k8sattributes, batch]
           exporters: [datadog]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, k8sattributes, batch]
+          exporters: [datadog]
 ---
 apiVersion: apps/v1
 kind: Deployment

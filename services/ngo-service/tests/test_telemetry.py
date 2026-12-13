@@ -368,3 +368,22 @@ def test_database_credentials_are_not_leaked(app_module, memory_exporters, capsy
     for item in memory_exporters["logs"].get_finished_logs():
         assert SECRET not in str(item.log_record.body)
         assert SECRET not in json.dumps(dict(item.log_record.resource.attributes), default=str)
+
+
+def test_init_db_pool_retries_and_injects_timeouts(app_module, monkeypatch):
+    calls = []
+
+    class _FlakyPool:
+        def __init__(self, minconn, maxconn, dsn=None):
+            calls.append(dsn)
+            if len(calls) < 3:
+                raise psycopg2.OperationalError("connection refused")
+
+    monkeypatch.setattr(app_module, "SimpleConnectionPool", _FlakyPool)
+    monkeypatch.setattr(app_module.time, "sleep", lambda _: None)
+
+    created = app_module.init_db_pool(DATABASE_URL, max_attempts=5, base_delay=0.01)
+    assert isinstance(created, _FlakyPool)
+    assert len(calls) == 3
+    assert "connect_timeout=5" in calls[0]
+    assert "statement_timeout" in calls[0]

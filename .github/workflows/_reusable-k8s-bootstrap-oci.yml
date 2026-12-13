@@ -106,13 +106,37 @@ jobs:
           mkdir -m 700 -p "${HOME}/.oci"
           umask 077
           OCI_KEY_FILE="${HOME}/.oci/oci_api_key.pem"
-          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_KEY_FILE}"
+          OCI_CONFIG_FILE="${HOME}/.oci/config"
+          python3 - "${OCI_KEY_FILE}" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          key_path = Path(sys.argv[1])
+          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "")
+          normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+          if "\\n" in normalized and "\n" not in normalized.strip():
+              normalized = normalized.replace("\\n", "\n")
+          normalized = normalized.strip()
+          if not normalized:
+              raise SystemExit("ERRO: Conteúdo da chave privada OCI está vazio.")
+          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", normalized) or \
+             not re.search(r"-----END [A-Z0-9 ]*PRIVATE KEY-----", normalized):
+              raise SystemExit("ERRO: Chave privada OCI não possui cabeçalho/rodapé PEM válido.")
+          fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+              os.fchmod(handle.fileno(), 0o600)
+              handle.write(normalized + "\n")
+          PY
+          chmod 600 "${OCI_KEY_FILE}"
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
             "${OCI_CLI_USER}" \
             "${OCI_CLI_FINGERPRINT}" \
             "${OCI_CLI_TENANCY}" \
             "${OCI_CLI_REGION}" \
-            "${OCI_KEY_FILE}" > "${HOME}/.oci/config"
+            "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          chmod 600 "${OCI_CONFIG_FILE}"
 
           {
             echo "OCI_TENANCY_OCID=${OCI_CLI_TENANCY}"
@@ -120,6 +144,9 @@ jobs:
             echo "OCI_FINGERPRINT=${OCI_CLI_FINGERPRINT}"
             echo "OCI_REGION=${OCI_CLI_REGION}"
             echo "OCI_PRIVATE_KEY_PATH=${OCI_KEY_FILE}"
+            echo "OCI_CLI_KEY_FILE=${OCI_KEY_FILE}"
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_CONFIG_FILE=${OCI_CONFIG_FILE}"
             echo "TF_VAR_private_key_path=${OCI_KEY_FILE}"
           } >> "${GITHUB_ENV}"
           unset OCI_CLI_KEY_CONTENT
@@ -302,6 +329,14 @@ jobs:
             --from-env-file="${AWS_CREDENTIALS_FILE}" \
             --dry-run=client \
             -o yaml | kubectl apply -f - >/dev/null
+          if ! kubectl -n solidarytech get secret solidarytech-aws-credentials -o json \
+            | jq -e '(.data.AWS_ACCESS_KEY_ID | length > 0) and (.data.AWS_SECRET_ACCESS_KEY | length > 0)' >/dev/null; then
+            echo "ERRO: Secret solidarytech-aws-credentials incompleto no namespace solidarytech." >&2
+            exit 1
+          fi
+
+          kubectl -n argocd annotate application solidarytech-oci-prod \
+            argocd.argoproj.io/refresh=hard --overwrite >/dev/null 2>&1 || true
 
           AWS_REGION=""
           for attempt in {1..120}; do
@@ -326,6 +361,7 @@ jobs:
               --attribute-definitions AttributeName=volunteer_id,AttributeType=S \
               --key-schema AttributeName=volunteer_id,KeyType=HASH \
               --billing-mode PAY_PER_REQUEST \
+              --tags Key=Project,Value=SolidaryTech Key=Environment,Value=Production Key=CostCenter,Value=NGO-Core \
               --region "${AWS_REGION}" >/dev/null
             aws dynamodb wait table-exists --table-name "${TABLE_NAME}" --region "${AWS_REGION}"
             TABLE_JSON=$(aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${AWS_REGION}" --output json)
@@ -341,16 +377,25 @@ jobs:
             exit 1
           fi
 
+          DEPLOY_READY=0
           for attempt in {1..120}; do
             if kubectl get deployment volunteer-service --namespace solidarytech >/dev/null 2>&1; then
+              DEPLOY_READY=1
               break
             fi
             sleep 5
           done
+          if [[ "${DEPLOY_READY}" -ne 1 ]]; then
+            echo "ERRO: Deployment volunteer-service não foi sincronizado pelo ArgoCD no tempo limite." >&2
+            kubectl -n argocd get application solidarytech-oci-prod -o jsonpath='{.status.sync.status} {.status.health.status} {.status.conditions}' || true
+            exit 1
+          fi
           kubectl rollout restart deployment/volunteer-service --namespace solidarytech
           if ! kubectl rollout status deployment/volunteer-service --namespace solidarytech --timeout=300s; then
             echo "ERRO: Rollout de deployment/volunteer-service no OKE excedeu o tempo limite (300s)." >&2
             kubectl -n solidarytech describe pods -l app=volunteer-service || true
+            kubectl -n solidarytech logs -l app=volunteer-service --all-containers --tail=30 || true
+            kubectl -n solidarytech logs -l app=volunteer-service --all-containers --previous --tail=30 || true
             kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
             exit 1
           fi

@@ -323,7 +323,7 @@ def discover_eks_iam_roles(runner=run_cli_json) -> dict[str, str]:
 
 
 def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str]:
-    """Localiza a instância EC2 da réplica PostgreSQL 15 tagged com Project=SolidaryTech."""
+    """Localiza a instância EC2 da réplica PostgreSQL 15 tagged com Project=SolidaryTech (inclusive stopped)."""
     resp = runner(
         [
             "aws",
@@ -333,7 +333,7 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
             region,
             "--filters",
             f"Name=tag:Project,Values={DEFAULT_PROJECT_TAG}",
-            "Name=instance-state-name,Values=running",
+            "Name=instance-state-name,Values=pending,running,stopping,stopped",
             "--output",
             "json",
         ]
@@ -350,7 +350,7 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
 
     if not instances:
         raise DiscoveryError(
-            f"Nenhuma instância EC2 em execução da réplica PostgreSQL 15 encontrada em {region} "
+            f"Nenhuma instância EC2 (running ou stopped) da réplica PostgreSQL 15 encontrada em {region} "
             f"(Project={DEFAULT_PROJECT_TAG}). Execute aws-data antes do bootstrap EKS."
         )
     if len(instances) > 1:
@@ -364,10 +364,17 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
     if not private_ip:
         raise DiscoveryError("A instância EC2 da réplica PostgreSQL não retornou PrivateIpAddress.")
 
+    state_name = str((inst.get("State") or {}).get("Name", "") or "running").strip()
+    sgs = inst.get("SecurityGroups") or []
+    sg_id = str((sgs[0] or {}).get("GroupId", "")).strip() if sgs and isinstance(sgs[0], dict) else ""
+
     return {
         "instance_id": str(inst.get("InstanceId", "")),
         "private_ip": private_ip,
         "public_ip": str(inst.get("PublicIpAddress", "") or ""),
+        "state": state_name,
+        "vpc_id": str(inst.get("VpcId", "") or ""),
+        "security_group_id": sg_id,
     }
 
 
@@ -562,6 +569,12 @@ def run_discovery(
 
         env_vars["EKS_CLUSTER_NAME"] = cluster["cluster_name"]
         env_vars["AWS_POSTGRES_REPLICA_HOST"] = replica["private_ip"]
+        env_vars["AWS_POSTGRES_REPLICA_INSTANCE_ID"] = replica["instance_id"]
+        env_vars["AWS_POSTGRES_REPLICA_STATE"] = replica["state"]
+        if replica["vpc_id"]:
+            env_vars["AWS_POSTGRES_REPLICA_VPC_ID"] = replica["vpc_id"]
+        if replica["security_group_id"]:
+            env_vars["AWS_POSTGRES_REPLICA_SG_ID"] = replica["security_group_id"]
         if replica["public_ip"]:
             env_vars["AWS_POSTGRES_REPLICA_PUBLIC_IP"] = replica["public_ip"]
 
@@ -569,11 +582,13 @@ def run_discovery(
         outputs["cluster_status"] = cluster["cluster_status"]
         outputs["postgres_replica_host"] = replica["private_ip"]
         outputs["postgres_replica_instance_id"] = replica["instance_id"]
+        outputs["postgres_replica_state"] = replica["state"]
         logs.append(
             f"Cluster EKS descoberto: {cluster['cluster_name']} (status={cluster['cluster_status']})."
         )
         logs.append(
-            f"Réplica PostgreSQL 15 descoberta: {replica['instance_id']} (IP privado {replica['private_ip']})."
+            f"Réplica PostgreSQL 15 descoberta: {replica['instance_id']} "
+            f"(estado={replica['state']}, IP privado {replica['private_ip']})."
         )
 
     else:
