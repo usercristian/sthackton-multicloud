@@ -433,9 +433,11 @@ class DiscoverAwsContextTests(unittest.TestCase):
         )
 
         self.assertEqual(env_vars["EKS_CLUSTER_NAME"], "solidarytech-eks-primary")
+        self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_PRIVATE_IP"], "10.20.1.25")
         self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_HOST"], "10.20.1.25")
         self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_PUBLIC_IP"], "203.0.113.10")
         self.assertEqual(env_vars["AWS_POSTGRES_REPLICA_INSTANCE_ID"], "i-0123456789abcdef0")
+        self.assertEqual(outputs["postgres_replica_private_ip"], "10.20.1.25")
         self.assertEqual(outputs["postgres_replica_instance_id"], "i-0123456789abcdef0")
         self.assertTrue(all(self.ACCOUNT_ID not in line for line in logs))
 

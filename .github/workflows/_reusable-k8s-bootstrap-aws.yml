@@ -185,7 +185,12 @@ jobs:
               --query 'Reservations[0].Instances[0].PrivateIpAddress' \
               --output text)
             if [[ -n "${REFRESHED_IP}" && "${REFRESHED_IP}" != "None" ]]; then
-              echo "AWS_POSTGRES_REPLICA_HOST=${REFRESHED_IP}" >> "${GITHUB_ENV}"
+              AWS_POSTGRES_REPLICA_PRIVATE_IP="${REFRESHED_IP}"
+              AWS_POSTGRES_REPLICA_HOST="${REFRESHED_IP}"
+              {
+                echo "AWS_POSTGRES_REPLICA_PRIVATE_IP=${REFRESHED_IP}"
+                echo "AWS_POSTGRES_REPLICA_HOST=${REFRESHED_IP}"
+              } >> "${GITHUB_ENV}"
             fi
             echo "Instância EC2 da réplica PostgreSQL iniciada e running."
           fi
@@ -193,7 +198,45 @@ jobs:
             --region "${AWS_REGION}" \
             --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}"
 
-          # 2. Garantir regra idempotente TCP/5432 para todo o CIDR da VPC no Security Group da réplica
+          # 1b. Confirmar IP privado da instância EC2 em execução e exportar deterministicamente em GITHUB_ENV
+          CURRENT_PRIVATE_IP=$(aws ec2 describe-instances \
+            --region "${AWS_REGION}" \
+            --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --query 'Reservations[0].Instances[0].PrivateIpAddress' \
+            --output text 2>/dev/null || true)
+          if [[ -n "${CURRENT_PRIVATE_IP}" && "${CURRENT_PRIVATE_IP}" != "None" ]]; then
+            PG_PRIVATE_IP="${CURRENT_PRIVATE_IP}"
+          else
+            PG_PRIVATE_IP="${AWS_POSTGRES_REPLICA_PRIVATE_IP:-${AWS_POSTGRES_REPLICA_HOST:-}}"
+          fi
+          if ! python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" <<'PY'
+          import ipaddress
+          import sys
+
+          candidate = sys.argv[1].strip()
+          public_ip = sys.argv[2].strip()
+          if not candidate:
+              raise SystemExit("ERRO: IP privado da réplica PostgreSQL não pôde ser resolvido.")
+          try:
+              addr = ipaddress.IPv4Address(candidate)
+          except ValueError:
+              raise SystemExit(f"ERRO: IP '{candidate}' da réplica PostgreSQL não é um IPv4 válido.")
+          if not addr.is_private:
+              raise SystemExit(f"ERRO: IP '{candidate}' da réplica PostgreSQL não é privado; recusando uso de IP público.")
+          if public_ip and candidate == public_ip:
+              raise SystemExit("ERRO: IP resolvido coincide com o IP público da EC2 PostgreSQL.")
+          PY
+          then
+            exit 1
+          fi
+          AWS_POSTGRES_REPLICA_PRIVATE_IP="${PG_PRIVATE_IP}"
+          AWS_POSTGRES_REPLICA_HOST="${PG_PRIVATE_IP}"
+          {
+            echo "AWS_POSTGRES_REPLICA_PRIVATE_IP=${PG_PRIVATE_IP}"
+            echo "AWS_POSTGRES_REPLICA_HOST=${PG_PRIVATE_IP}"
+          } >> "${GITHUB_ENV}"
+
+          # 2. Garantir regras idempotentes TCP/5432 (CIDR 10.20.0.0/16 / VPC e Security Groups dos worker nodes EKS)
           VPC_CIDR="10.20.0.0/16"
           if [[ -n "${AWS_POSTGRES_REPLICA_VPC_ID:-}" ]]; then
             FOUND_CIDR=$(aws ec2 describe-vpcs \
@@ -206,21 +249,68 @@ jobs:
             fi
           fi
           if [[ -n "${AWS_POSTGRES_REPLICA_SG_ID:-}" ]]; then
-            set +e
-            SG_OUT=$(aws ec2 authorize-security-group-ingress \
-              --region "${AWS_REGION}" \
-              --group-id "${AWS_POSTGRES_REPLICA_SG_ID}" \
-              --protocol tcp \
-              --port 5432 \
-              --cidr "${VPC_CIDR}" 2>&1)
-            SG_RC=$?
-            set -e
-            if [[ "${SG_RC}" -eq 0 ]]; then
-              echo "Regra TCP/5432 para ${VPC_CIDR} autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
-            elif grep -q "InvalidPermission.Duplicate" <<<"${SG_OUT}"; then
-              echo "Regra TCP/5432 para ${VPC_CIDR} já estava autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+            CIDRS_TO_AUTHORIZE=("10.20.0.0/16")
+            if [[ "${VPC_CIDR}" != "10.20.0.0/16" ]]; then
+              CIDRS_TO_AUTHORIZE+=("${VPC_CIDR}")
+            fi
+            for target_cidr in "${CIDRS_TO_AUTHORIZE[@]}"; do
+              set +e
+              SG_OUT=$(aws ec2 authorize-security-group-ingress \
+                --region "${AWS_REGION}" \
+                --group-id "${AWS_POSTGRES_REPLICA_SG_ID}" \
+                --protocol tcp \
+                --port 5432 \
+                --cidr "${target_cidr}" 2>&1)
+              SG_RC=$?
+              set -e
+              if [[ "${SG_RC}" -eq 0 ]]; then
+                echo "Regra TCP/5432 para ${target_cidr} autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+              elif grep -q "InvalidPermission.Duplicate" <<<"${SG_OUT}"; then
+                echo "Regra TCP/5432 para ${target_cidr} já estava autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+              else
+                echo "Aviso: Não foi possível atualizar Security Group '${AWS_POSTGRES_REPLICA_SG_ID}' para ${target_cidr}: ${SG_OUT}" >&2
+              fi
+            done
+
+            mapfile -t EKS_WORKER_SGS < <(
+              {
+                if [[ -n "${EKS_CLUSTER_NAME:-}" ]]; then
+                  aws ec2 describe-instances \
+                    --region "${AWS_REGION}" \
+                    --filters \
+                      "Name=tag:eks:cluster-name,Values=${EKS_CLUSTER_NAME}" \
+                      "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                    --query 'Reservations[].Instances[].SecurityGroups[].GroupId' \
+                    --output text 2>/dev/null || true
+                  aws eks describe-cluster \
+                    --region "${AWS_REGION}" \
+                    --name "${EKS_CLUSTER_NAME}" \
+                    --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' \
+                    --output text 2>/dev/null || true
+                fi
+              } | tr '\t' '\n' | awk '/^sg-[0-9a-f]+$/ { print $1 }' | sort -u
+            )
+            if [[ "${#EKS_WORKER_SGS[@]}" -gt 0 ]]; then
+              for worker_sg in "${EKS_WORKER_SGS[@]}"; do
+                set +e
+                SG_OUT=$(aws ec2 authorize-security-group-ingress \
+                  --region "${AWS_REGION}" \
+                  --group-id "${AWS_POSTGRES_REPLICA_SG_ID}" \
+                  --protocol tcp \
+                  --port 5432 \
+                  --source-group "${worker_sg}" 2>&1)
+                SG_RC=$?
+                set -e
+                if [[ "${SG_RC}" -eq 0 ]]; then
+                  echo "Regra TCP/5432 para source-group '${worker_sg}' autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+                elif grep -q "InvalidPermission.Duplicate" <<<"${SG_OUT}"; then
+                  echo "Regra TCP/5432 para source-group '${worker_sg}' já estava autorizada no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}'."
+                else
+                  echo "Aviso: Não foi possível autorizar source-group '${worker_sg}' no Security Group '${AWS_POSTGRES_REPLICA_SG_ID}': ${SG_OUT}" >&2
+                fi
+              done
             else
-              echo "Aviso: Não foi possível atualizar Security Group '${AWS_POSTGRES_REPLICA_SG_ID}': ${SG_OUT}" >&2
+              echo "Aviso: Nenhum Security Group de worker node EKS encontrado para '${EKS_CLUSTER_NAME:-n/a}'; regra CIDR ${VPC_CIDR} mantida."
             fi
           fi
 
@@ -735,14 +825,36 @@ jobs:
           fi
           RESOLVED_DB_PASSWORD=$(<"${POSTGRES_PASSWORD_FILE}")
 
+          PG_PRIVATE_IP="${AWS_POSTGRES_REPLICA_PRIVATE_IP:-${AWS_POSTGRES_REPLICA_HOST:-}}"
+          if ! python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" <<'PY'
+          import ipaddress
+          import sys
+
+          candidate = sys.argv[1].strip()
+          public_ip = sys.argv[2].strip()
+          if not candidate:
+              raise SystemExit("ERRO: AWS_POSTGRES_REPLICA_PRIVATE_IP está vazio.")
+          try:
+              addr = ipaddress.IPv4Address(candidate)
+          except ValueError:
+              raise SystemExit(f"ERRO: Host PostgreSQL '{candidate}' não é um endereço IPv4 válido.")
+          if not addr.is_private:
+              raise SystemExit(f"ERRO: Host PostgreSQL '{candidate}' não é um IP privado; recusando uso de IP público.")
+          if public_ip and candidate == public_ip:
+              raise SystemExit("ERRO: Host PostgreSQL coincide com o IP público da EC2; recusando configuração.")
+          PY
+          then
+            exit 1
+          fi
+
           DB_PASSWORD_URLENCODED=$(RESOLVED_DB_PASSWORD="${RESOLVED_DB_PASSWORD}" python3 -c \
             'import os; from urllib.parse import quote; print(quote(os.environ["RESOLVED_DB_PASSWORD"], safe=""))')
-          NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${AWS_POSTGRES_REPLICA_HOST}:${AWS_POSTGRES_PORT}/ngos?sslmode=require"
-          DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${AWS_POSTGRES_REPLICA_HOST}:${AWS_POSTGRES_PORT}/donations?sslmode=require"
+          NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/ngos?sslmode=require"
+          DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/donations?sslmode=require"
 
           kubectl create secret generic solidarytech-db-secret \
             --namespace solidarytech \
-            --from-literal="POSTGRES_HOST=${AWS_POSTGRES_REPLICA_HOST}" \
+            --from-literal="POSTGRES_HOST=${PG_PRIVATE_IP}" \
             --from-literal="POSTGRES_PORT=${AWS_POSTGRES_PORT}" \
             --from-literal="POSTGRES_USER=${AWS_POSTGRES_USER}" \
             --from-literal="POSTGRES_PASSWORD=${RESOLVED_DB_PASSWORD}" \
@@ -824,18 +936,48 @@ jobs:
         run: |
           set -euo pipefail
           set +x
+
+          PG_PRIVATE_IP="${AWS_POSTGRES_REPLICA_PRIVATE_IP:-${AWS_POSTGRES_REPLICA_HOST:-}}"
+          if ! python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" <<'PY'
+          import ipaddress
+          import sys
+
+          candidate = sys.argv[1].strip()
+          public_ip = sys.argv[2].strip()
+          if not candidate:
+              raise SystemExit("ERRO: AWS_POSTGRES_REPLICA_PRIVATE_IP não definido para validação de conectividade.")
+          try:
+              addr = ipaddress.IPv4Address(candidate)
+          except ValueError:
+              raise SystemExit(f"ERRO: Endereço PostgreSQL '{candidate}' não é IPv4 válido.")
+          if not addr.is_private:
+              raise SystemExit(f"ERRO: Endereço PostgreSQL '{candidate}' não é um IP privado.")
+          if public_ip and candidate == public_ip:
+              raise SystemExit("ERRO: Endereço PostgreSQL coincide com o IP público da EC2.")
+          PY
+          then
+            exit 1
+          fi
+
+          SECRET_PG_HOST=$(kubectl -n solidarytech get secret solidarytech-db-secret \
+            -o jsonpath='{.data.POSTGRES_HOST}' | base64 --decode)
+          if [[ "${SECRET_PG_HOST}" != "${PG_PRIVATE_IP}" ]]; then
+            echo "ERRO: POSTGRES_HOST no Secret solidarytech-db-secret (${SECRET_PG_HOST:-vazio}) diverge do IP privado esperado (${PG_PRIVATE_IP})." >&2
+            exit 1
+          fi
+
           check_pg_port() {
             kubectl -n solidarytech run "pg-port-check-${GITHUB_RUN_ID}-$RANDOM" \
               --rm -i --restart=Never \
               --image=docker.io/library/busybox:1.36 \
-              --command -- nc -z -w 5 "${AWS_POSTGRES_REPLICA_HOST}" "${AWS_POSTGRES_PORT}" >/dev/null 2>&1
+              --command -- nc -zv -w 3 "${PG_PRIVATE_IP}" "${AWS_POSTGRES_PORT}" >/dev/null 2>&1
           }
           check_pg_ready() {
             kubectl -n solidarytech run "pg-ready-check-${GITHUB_RUN_ID}-$RANDOM" \
               --rm -i --restart=Never \
               --image=docker.io/library/postgres:15-alpine \
               --command -- env PGSSLMODE=require pg_isready \
-                -h "${AWS_POSTGRES_REPLICA_HOST}" -p "${AWS_POSTGRES_PORT}" -t 5 >/dev/null 2>&1
+                -h "${PG_PRIVATE_IP}" -p "${AWS_POSTGRES_PORT}" -t 3 >/dev/null 2>&1
           }
           check_pg_auth() {
             local pod_name="pg-auth-check-${GITHUB_RUN_ID}-$RANDOM"
@@ -871,64 +1013,27 @@ jobs:
               return 1
             fi
             if ! kubectl -n solidarytech exec "${pod_name}" -- sh -ceu \
-              'for database in ngos donations; do [ "$(PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=require psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$database" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]; done' \
+              'for database in ngos donations; do [ "$(PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=require PGCONNECT_TIMEOUT=3 psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$database" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]; done' \
               >/dev/null 2>&1; then
               kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
               return 1
             fi
             kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1
           }
-          if check_pg_port && check_pg_ready; then
-            if check_pg_auth; then
-              echo "Conectividade TCP/${AWS_POSTGRES_PORT}, SSL/TLS e autenticação PostgreSQL confirmadas para ngos e donations."
-              exit 0
-            fi
-            echo "ERRO: PostgreSQL aceitou conexões SSL/TLS, mas a autenticação de solidaryadmin falhou em ngos ou donations." >&2
+
+          if ! check_pg_port; then
+            echo "ERRO: Timeout ou falha de conectividade TCP/${AWS_POSTGRES_PORT} do EKS até o IP privado ${PG_PRIVATE_IP} da réplica PostgreSQL (timeout 3s). Abortando antes do rollout dos deployments." >&2
             exit 1
           fi
-
-          echo "Aviso: Porta TCP/${AWS_POSTGRES_PORT} ou resposta PostgreSQL SSL/TLS indisponível em ${AWS_POSTGRES_REPLICA_HOST}; tentando recuperação automática da réplica..."
-          SSM_PING=$(aws ssm describe-instance-information \
-            --region "${AWS_REGION}" \
-            --filters "Key=InstanceIds,Values=${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-            --query 'InstanceInformationList[0].PingStatus' \
-            --output text 2>/dev/null || true)
-          if [[ "${SSM_PING}" == "Online" ]]; then
-            CMD_ID=$(aws ssm send-command \
-              --region "${AWS_REGION}" \
-              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-              --document-name "AWS-RunShellScript" \
-              --parameters 'commands=["systemctl enable --now postgresql","systemctl restart postgresql","pg_isready -h 127.0.0.1 -p 5432"]' \
-              --query 'Command.CommandId' \
-              --output text 2>/dev/null || true)
-            if [[ -n "${CMD_ID}" && "${CMD_ID}" != "None" ]]; then
-              aws ssm wait command-executed \
-                --region "${AWS_REGION}" \
-                --command-id "${CMD_ID}" \
-                --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" 2>/dev/null || true
-            fi
-          else
-            aws ec2 reboot-instances \
-              --region "${AWS_REGION}" \
-              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" >/dev/null
-            aws ec2 wait instance-status-ok \
-              --region "${AWS_REGION}" \
-              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" || true
+          if ! check_pg_ready; then
+            echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} acessível em ${PG_PRIVATE_IP}, mas handshake SSL/TLS PostgreSQL (pg_isready, timeout 3s) falhou. Abortando antes do rollout dos deployments." >&2
+            exit 1
           fi
-
-          for attempt in $(seq 1 6); do
-            if check_pg_port && check_pg_ready; then
-              if check_pg_auth; then
-                echo "Conectividade TCP/${AWS_POSTGRES_PORT}, SSL/TLS e autenticação PostgreSQL restauradas após recuperação (tentativa ${attempt}/6)."
-                exit 0
-              fi
-              echo "ERRO: Autenticação de solidaryadmin falhou após recuperação da réplica PostgreSQL." >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} ou resposta PostgreSQL SSL/TLS da réplica (${AWS_POSTGRES_REPLICA_HOST}) permanece indisponível a partir do EKS." >&2
-          exit 1
+          if ! check_pg_auth; then
+            echo "ERRO: PostgreSQL em ${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT} aceitou conexões SSL/TLS, mas a autenticação de solidaryadmin falhou em ngos ou donations." >&2
+            exit 1
+          fi
+          echo "Conectividade TCP/${AWS_POSTGRES_PORT} (timeout 3s), SSL/TLS e autenticação PostgreSQL confirmadas contra o IP privado ${PG_PRIVATE_IP} para ngos e donations."
 
       - name: Aplicar overlay k8s/overlays/aws-primary e aguardar rollouts
         id: apply-overlay

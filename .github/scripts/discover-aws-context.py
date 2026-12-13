@@ -363,6 +363,16 @@ def discover_postgres_replica(region: str, runner=run_cli_json) -> dict[str, str
     private_ip = str(inst.get("PrivateIpAddress", "")).strip()
     if not private_ip:
         raise DiscoveryError("A instância EC2 da réplica PostgreSQL não retornou PrivateIpAddress.")
+    try:
+        parsed_private_ip = ipaddress.IPv4Address(private_ip)
+    except ValueError as exc:
+        raise DiscoveryError(
+            f"PrivateIpAddress retornado pela réplica PostgreSQL não é IPv4 válido: '{private_ip}'."
+        ) from exc
+    if not parsed_private_ip.is_private:
+        raise DiscoveryError(
+            f"PrivateIpAddress retornado pela réplica PostgreSQL não pertence a faixa privada: '{private_ip}'."
+        )
 
     state_name = str((inst.get("State") or {}).get("Name", "") or "running").strip()
     sgs = inst.get("SecurityGroups") or []
@@ -568,6 +578,7 @@ def run_discovery(
         replica = discover_postgres_replica(region, runner=runner)
 
         env_vars["EKS_CLUSTER_NAME"] = cluster["cluster_name"]
+        env_vars["AWS_POSTGRES_REPLICA_PRIVATE_IP"] = replica["private_ip"]
         env_vars["AWS_POSTGRES_REPLICA_HOST"] = replica["private_ip"]
         env_vars["AWS_POSTGRES_REPLICA_INSTANCE_ID"] = replica["instance_id"]
         env_vars["AWS_POSTGRES_REPLICA_STATE"] = replica["state"]
@@ -580,6 +591,7 @@ def run_discovery(
 
         outputs["cluster_name"] = cluster["cluster_name"]
         outputs["cluster_status"] = cluster["cluster_status"]
+        outputs["postgres_replica_private_ip"] = replica["private_ip"]
         outputs["postgres_replica_host"] = replica["private_ip"]
         outputs["postgres_replica_instance_id"] = replica["instance_id"]
         outputs["postgres_replica_state"] = replica["state"]
