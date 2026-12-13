@@ -16,6 +16,18 @@ data "aws_ami" "ubuntu_2204" {
 
 locals {
   resolved_ami_id = var.ami_id != "" ? var.ami_id : data.aws_ami.ubuntu_2204[0].id
+  pg_replica_user_data_base64 = base64gzip(templatefile("${path.module}/templates/postgres-replica-userdata.sh.tftpl", {
+    aws_region                 = var.aws_region
+    internal_allowed_cidrs     = local.internal_allowed_cidrs
+    oci_authorized_cidrs       = var.oci_authorized_cidrs
+    oci_primary_pg_host        = var.oci_primary_pg_host
+    oci_primary_pg_port        = var.oci_primary_pg_port
+    oci_primary_pg_user        = var.oci_primary_pg_user
+    oci_primary_pg_sslmode     = var.oci_primary_pg_sslmode
+    replication_secret_arn     = var.replication_secret_arn
+    configure_subscription_b64 = filebase64("${path.module}/templates/configure-subscription.sh")
+    promote_replica_script_b64 = filebase64("${path.module}/templates/promote-replica.sh")
+  }))
 }
 
 resource "aws_instance" "pg_replica" {
@@ -39,19 +51,15 @@ resource "aws_instance" "pg_replica" {
     delete_on_termination = true
   }
 
-  user_data = templatefile("${path.module}/templates/postgres-replica-userdata.sh.tftpl", {
-    aws_region                 = var.aws_region
-    internal_allowed_cidrs     = local.internal_allowed_cidrs
-    oci_authorized_cidrs       = var.oci_authorized_cidrs
-    oci_primary_pg_host        = var.oci_primary_pg_host
-    oci_primary_pg_port        = var.oci_primary_pg_port
-    oci_primary_pg_user        = var.oci_primary_pg_user
-    oci_primary_pg_sslmode     = var.oci_primary_pg_sslmode
-    replication_secret_arn     = var.replication_secret_arn
-    configure_subscription_b64 = filebase64("${path.module}/templates/configure-subscription.sh")
-    promote_replica_script_b64 = filebase64("${path.module}/templates/promote-replica.sh")
-  })
+  user_data_base64            = local.pg_replica_user_data_base64
   user_data_replace_on_change = false
+
+  lifecycle {
+    precondition {
+      condition     = length(local.pg_replica_user_data_base64) <= 16384
+      error_message = "O payload user_data_base64 comprimido com gzip excede o limite seguro de 16384 bytes para EC2."
+    }
+  }
 
   tags = merge(var.tags, {
     Name        = "solidarytech-aws-pg-replica"
