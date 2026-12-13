@@ -75,8 +75,114 @@ jobs:
             --mode eks-bootstrap \
             --region "${AWS_REGION}"
 
+      - name: Preparar senha PostgreSQL em SecureString temporário
+        id: prepare-postgres-password
+        env:
+          POSTGRES_PASSWORD_SECRET: ${{ secrets.POSTGRES_PASSWORD }}
+          AWS_POSTGRES_PASSWORD_SECRET: ${{ secrets.AWS_POSTGRES_PASSWORD }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          PASSWORD_FILE=""
+          REQUEST_FILE=""
+          OCI_TMP_DIR=""
+          cleanup() {
+            unset POSTGRES_PASSWORD_SECRET AWS_POSTGRES_PASSWORD_SECRET RESOLVED_DB_PASSWORD
+            unset ENCODED_PW VAULT_ID
+            unset OCI_CLI_KEY_CONTENT
+            if [[ -n "${REQUEST_FILE}" ]]; then
+              rm -f -- "${REQUEST_FILE}"
+            fi
+            if [[ -n "${OCI_TMP_DIR}" ]]; then
+              rm -rf -- "${OCI_TMP_DIR}"
+            fi
+          }
+          trap cleanup EXIT
+
+          RESOLVED_DB_PASSWORD=""
+          DB_PASSWORD_SOURCE=""
+          if [[ -n "${POSTGRES_PASSWORD_SECRET:-}" ]]; then
+            RESOLVED_DB_PASSWORD="${POSTGRES_PASSWORD_SECRET}"
+            DB_PASSWORD_SOURCE="GitHub-Secret-POSTGRES_PASSWORD"
+          elif [[ -n "${AWS_POSTGRES_PASSWORD_SECRET:-}" ]]; then
+            RESOLVED_DB_PASSWORD="${AWS_POSTGRES_PASSWORD_SECRET}"
+            DB_PASSWORD_SOURCE="GitHub-Secret-AWS_POSTGRES_PASSWORD"
+          elif [[ -n "${OCI_CLI_TENANCY:-}" && -n "${OCI_CLI_USER:-}" && \
+                  -n "${OCI_CLI_FINGERPRINT:-}" && -n "${OCI_CLI_KEY_CONTENT:-}" && \
+                  -n "${OCI_CLI_COMPARTMENT:-}" ]]; then
+            python3 -m pip install --quiet --disable-pip-version-check oci-cli
+            OCI_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/eks-oci-vault.XXXXXX")
+            chmod 700 "${OCI_TMP_DIR}"
+            umask 077
+            printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_TMP_DIR}/oci_api_key.pem"
+            printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+              "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
+              "${OCI_CLI_REGION}" "${OCI_TMP_DIR}/oci_api_key.pem" > "${OCI_TMP_DIR}/config"
+            VAULT_ID=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
+              kms management vault list --compartment-id "${OCI_CLI_COMPARTMENT}" --all \
+              --query 'data[?"display-name"==`solidarytech-vault-prod` && "lifecycle-state"==`ACTIVE`] | [0].id' \
+              --raw-output)
+            if [[ -n "${VAULT_ID}" && "${VAULT_ID}" != "null" ]]; then
+              ENCODED_PW=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
+                secrets secret-bundle get-secret-bundle-by-name --vault-id "${VAULT_ID}" \
+                --secret-name "solidarytech-postgres-password" --stage CURRENT \
+                --query 'data."secret-bundle-content".content' --raw-output)
+              if [[ -n "${ENCODED_PW}" && "${ENCODED_PW}" != "null" ]]; then
+                RESOLVED_DB_PASSWORD=$(printf '%s' "${ENCODED_PW}" | base64 --decode)
+                DB_PASSWORD_SOURCE="OCI-Vault-solidarytech-postgres-password"
+              fi
+            fi
+          fi
+          if [[ -z "${RESOLVED_DB_PASSWORD}" ]]; then
+            echo "ERRO: Senha PostgreSQL não localizada no OCI Vault nem em POSTGRES_PASSWORD / AWS_POSTGRES_PASSWORD." >&2
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "${RESOLVED_DB_PASSWORD}"
+
+          PASSWORD_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-postgres-password.XXXXXX")
+          chmod 600 "${PASSWORD_FILE}"
+          printf '%s' "${RESOLVED_DB_PASSWORD}" > "${PASSWORD_FILE}"
+          echo "password_file=${PASSWORD_FILE}" >> "${GITHUB_OUTPUT}"
+
+          SSM_PARAMETER_NAME="/solidarytech/bootstrap/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/solidaryadmin-password"
+          {
+            echo "ssm_parameter_name=${SSM_PARAMETER_NAME}"
+            echo "password_source=${DB_PASSWORD_SOURCE}"
+          } >> "${GITHUB_OUTPUT}"
+          REQUEST_FILE=$(mktemp "${RUNNER_TEMP}/ssm-securestring-request.XXXXXX")
+          chmod 600 "${REQUEST_FILE}"
+          export RESOLVED_DB_PASSWORD
+          python3 - "${REQUEST_FILE}" "${SSM_PARAMETER_NAME}" <<'PY'
+          import json
+          import os
+          import sys
+
+          with open(sys.argv[1], "w", encoding="utf-8") as request_file:
+              json.dump(
+                  {
+                      "Name": sys.argv[2],
+                      "Type": "SecureString",
+                      "Tier": "Standard",
+                      "Value": os.environ["RESOLVED_DB_PASSWORD"],
+                  },
+                  request_file,
+              )
+          PY
+          aws ssm put-parameter \
+            --cli-input-json "file://${REQUEST_FILE}" \
+            --region "${AWS_REGION}" >/dev/null
+          echo "Senha PostgreSQL preparada como SecureString transitório."
+
       - name: Garantir réplica PostgreSQL 15 ativa e TCP/5432 liberado na VPC
         id: ensure-postgres-replica
+        env:
+          POSTGRES_PASSWORD_PARAMETER: ${{ steps.prepare-postgres-password.outputs.ssm_parameter_name }}
         run: |
           set -euo pipefail
           set +x
@@ -107,6 +213,9 @@ jobs:
             fi
             echo "Instância EC2 da réplica PostgreSQL iniciada e running."
           fi
+          aws ec2 wait instance-running \
+            --region "${AWS_REGION}" \
+            --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}"
 
           # 2. Garantir regra idempotente TCP/5432 para todo o CIDR da VPC no Security Group da réplica
           VPC_CIDR="10.20.0.0/16"
@@ -139,31 +248,90 @@ jobs:
             fi
           fi
 
-          # 3. Se SSM agent estiver online, garantir serviço postgresql ativo e escutando em 5432
-          SSM_PING=$(aws ssm describe-instance-information \
-            --region "${AWS_REGION}" \
-            --filters "Key=InstanceIds,Values=${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-            --query 'InstanceInformationList[0].PingStatus' \
-            --output text 2>/dev/null || true)
-          if [[ "${SSM_PING}" == "Online" ]]; then
-            echo "SSM online na réplica PostgreSQL; validando serviço postgresql e porta 5432..."
-            CMD_ID=$(aws ssm send-command \
+          # 3. Aguarda SSM e sincroniza role/grants sem transportar a senha nos parâmetros do comando.
+          : "${POSTGRES_PASSWORD_PARAMETER:?Parâmetro SecureString PostgreSQL não preparado}"
+          SSM_PING="Offline"
+          for attempt in $(seq 1 24); do
+            SSM_PING=$(aws ssm describe-instance-information \
               --region "${AWS_REGION}" \
-              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-              --document-name "AWS-RunShellScript" \
-              --parameters 'commands=["systemctl enable --now postgresql","pg_isready -h 127.0.0.1 -p 5432"]' \
-              --query 'Command.CommandId' \
+              --filters "Key=InstanceIds,Values=${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --query 'InstanceInformationList[0].PingStatus' \
               --output text 2>/dev/null || true)
-            if [[ -n "${CMD_ID}" && "${CMD_ID}" != "None" ]]; then
-              aws ssm wait command-executed \
-                --region "${AWS_REGION}" \
-                --command-id "${CMD_ID}" \
-                --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" 2>/dev/null || \
-                echo "Aviso: Verificação SSM do PostgreSQL retornou alerta; validação TCP será feita a partir do EKS."
+            if [[ "${SSM_PING}" == "Online" ]]; then
+              break
             fi
-          else
-            echo "SSM agent indisponível na réplica PostgreSQL (status=${SSM_PING:-offline}); porta 5432 será validada a partir do EKS."
+            sleep 5
+          done
+          if [[ "${SSM_PING}" != "Online" ]]; then
+            echo "ERRO: SSM Agent da réplica PostgreSQL não ficou Online; sincronização da role não executada." >&2
+            exit 1
           fi
+
+          SSM_COMMAND_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-postgres-command.XXXXXX")
+          chmod 600 "${SSM_COMMAND_FILE}"
+          trap 'rm -f -- "${SSM_COMMAND_FILE}"' EXIT
+          python3 - "${SSM_COMMAND_FILE}" "${POSTGRES_PASSWORD_PARAMETER}" <<'PY'
+          import json
+          import shlex
+          import sys
+
+          parameter_name = shlex.quote(sys.argv[2])
+          script = """set -euo pipefail
+          set +x
+          systemctl enable --now postgresql
+          pg_isready -h 127.0.0.1 -p 5432
+          umask 077
+          SECRET_RESPONSE_FILE=$(mktemp /run/solidarytech-postgres-secret.XXXXXX)
+          trap 'rm -f -- "${SECRET_RESPONSE_FILE}"' EXIT
+          aws ssm get-parameter --name __SSM_PARAMETER_NAME__ --with-decryption --output json > "${SECRET_RESPONSE_FILE}"
+          python3 - "${SECRET_RESPONSE_FILE}" <<'PYTHON' | sudo -u postgres psql -v ON_ERROR_STOP=1 -d postgres >/dev/null
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as response_file:
+              password = json.load(response_file)["Parameter"]["Value"]
+          quoted_password = "'" + password.replace("'", "''") + "'"
+          print("ALTER ROLE solidaryadmin WITH LOGIN PASSWORD " + quoted_password + ";")
+          print("GRANT ALL PRIVILEGES ON DATABASE ngos TO solidaryadmin;")
+          print("GRANT ALL PRIVILEGES ON DATABASE donations TO solidaryadmin;")
+          PYTHON
+          echo "Role PostgreSQL e grants sincronizados."
+          """
+          script = script.replace("__SSM_PARAMETER_NAME__", parameter_name)
+          with open(sys.argv[1], "w", encoding="utf-8") as command_file:
+              json.dump({"commands": [script]}, command_file)
+          PY
+          CMD_ID=$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "file://${SSM_COMMAND_FILE}" \
+            --query 'Command.CommandId' \
+            --output text)
+          if ! aws ssm wait command-executed \
+            --region "${AWS_REGION}" \
+            --command-id "${CMD_ID}" \
+            --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" >/dev/null 2>&1; then
+            SSM_STATUS=$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${CMD_ID}" \
+              --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --query Status \
+              --output text 2>/dev/null || echo "Unknown")
+            echo "ERRO: Sincronização PostgreSQL via SSM falhou (status=${SSM_STATUS})." >&2
+            exit 1
+          fi
+          SSM_STATUS=$(aws ssm get-command-invocation \
+            --region "${AWS_REGION}" \
+            --command-id "${CMD_ID}" \
+            --instance-id "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+            --query Status \
+            --output text)
+          if [[ "${SSM_STATUS}" != "Success" ]]; then
+            echo "ERRO: Sincronização PostgreSQL via SSM não concluiu com sucesso (status=${SSM_STATUS})." >&2
+            exit 1
+          fi
+          echo "Réplica PostgreSQL disponível; senha e privilégios da role solidaryadmin sincronizados."
 
       - name: Setup kubectl
         uses: azure/setup-kubectl@v4
@@ -380,27 +548,20 @@ jobs:
         env:
           GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
           GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          POSTGRES_PASSWORD_SECRET: ${{ secrets.POSTGRES_PASSWORD }}
-          AWS_POSTGRES_PASSWORD_SECRET: ${{ secrets.AWS_POSTGRES_PASSWORD }}
-          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
-          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
-          OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
+          DB_PASSWORD_SOURCE: ${{ steps.prepare-postgres-password.outputs.password_source }}
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
         run: |
           set -euo pipefail
           set +x
 
           AWS_CREDS_ENV_FILE=""
-          OCI_TMP_DIR=""
           cleanup() {
             unset GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN
-            unset POSTGRES_PASSWORD_SECRET AWS_POSTGRES_PASSWORD_SECRET RESOLVED_DB_PASSWORD
+            unset RESOLVED_DB_PASSWORD
             unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
-            unset OCI_CLI_KEY_CONTENT DD_API_KEY
+            unset DD_API_KEY
             [[ -n "${AWS_CREDS_ENV_FILE}" ]] && rm -f -- "${AWS_CREDS_ENV_FILE}"
-            [[ -n "${OCI_TMP_DIR}" ]] && rm -rf -- "${OCI_TMP_DIR}"
           }
           trap cleanup EXIT
 
@@ -422,45 +583,11 @@ jobs:
           kubectl -n solidarytech patch serviceaccount default \
             -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' >/dev/null
 
-          RESOLVED_DB_PASSWORD=""
-          DB_PASSWORD_SOURCE=""
-          if [[ -n "${POSTGRES_PASSWORD_SECRET:-}" ]]; then
-            RESOLVED_DB_PASSWORD="${POSTGRES_PASSWORD_SECRET}"
-            DB_PASSWORD_SOURCE="GitHub-Secret-POSTGRES_PASSWORD"
-          elif [[ -n "${AWS_POSTGRES_PASSWORD_SECRET:-}" ]]; then
-            RESOLVED_DB_PASSWORD="${AWS_POSTGRES_PASSWORD_SECRET}"
-            DB_PASSWORD_SOURCE="GitHub-Secret-AWS_POSTGRES_PASSWORD"
-          elif [[ -n "${OCI_CLI_TENANCY:-}" && -n "${OCI_CLI_USER:-}" && \
-                  -n "${OCI_CLI_FINGERPRINT:-}" && -n "${OCI_CLI_KEY_CONTENT:-}" && \
-                  -n "${OCI_CLI_COMPARTMENT:-}" ]]; then
-            python3 -m pip install --quiet --disable-pip-version-check oci-cli
-            OCI_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/eks-oci-vault.XXXXXX")
-            chmod 700 "${OCI_TMP_DIR}"
-            umask 077
-            printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_TMP_DIR}/oci_api_key.pem"
-            printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
-              "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
-              "${OCI_CLI_REGION}" "${OCI_TMP_DIR}/oci_api_key.pem" > "${OCI_TMP_DIR}/config"
-            VAULT_ID=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
-              kms management vault list --compartment-id "${OCI_CLI_COMPARTMENT}" --all \
-              --query 'data[?"display-name"==`solidarytech-vault-prod` && "lifecycle-state"==`ACTIVE`] | [0].id' \
-              --raw-output)
-            if [[ -n "${VAULT_ID}" && "${VAULT_ID}" != "null" ]]; then
-              ENCODED_PW=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
-                secrets secret-bundle get-secret-bundle-by-name --vault-id "${VAULT_ID}" \
-                --secret-name "solidarytech-postgres-password" --stage CURRENT \
-                --query 'data."secret-bundle-content".content' --raw-output)
-              if [[ -n "${ENCODED_PW}" && "${ENCODED_PW}" != "null" ]]; then
-                RESOLVED_DB_PASSWORD=$(printf '%s' "${ENCODED_PW}" | base64 --decode)
-                printf '::add-mask::%s\n' "${RESOLVED_DB_PASSWORD}"
-                DB_PASSWORD_SOURCE="OCI-Vault-solidarytech-postgres-password"
-              fi
-            fi
-          fi
-          if [[ -z "${RESOLVED_DB_PASSWORD}" ]]; then
-            echo "ERRO: Senha PostgreSQL não localizada no OCI Vault nem em POSTGRES_PASSWORD / AWS_POSTGRES_PASSWORD." >&2
+          if [[ -z "${POSTGRES_PASSWORD_FILE:-}" || ! -r "${POSTGRES_PASSWORD_FILE}" ]]; then
+            echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível." >&2
             exit 1
           fi
+          RESOLVED_DB_PASSWORD=$(<"${POSTGRES_PASSWORD_FILE}")
 
           DB_PASSWORD_URLENCODED=$(RESOLVED_DB_PASSWORD="${RESOLVED_DB_PASSWORD}" python3 -c \
             'import os; from urllib.parse import quote; print(quote(os.environ["RESOLVED_DB_PASSWORD"], safe=""))')
@@ -508,6 +635,37 @@ jobs:
             echo "db_password_source=${DB_PASSWORD_SOURCE}"
             echo "dd_secret_status=${DD_SECRET_STATUS}"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Remover senha transitória após sincronização
+        if: always()
+        env:
+          POSTGRES_PASSWORD_FILE: ${{ steps.prepare-postgres-password.outputs.password_file }}
+          POSTGRES_PASSWORD_PARAMETER: ${{ steps.prepare-postgres-password.outputs.ssm_parameter_name }}
+        run: |
+          set -euo pipefail
+          set +x
+          CLEANUP_FAILED=0
+          if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
+            if ! rm -f -- "${POSTGRES_PASSWORD_FILE}"; then
+              echo "ERRO: Não foi possível remover o arquivo temporário da senha PostgreSQL." >&2
+              CLEANUP_FAILED=1
+            fi
+          fi
+          if [[ -n "${POSTGRES_PASSWORD_PARAMETER:-}" ]]; then
+            if ! DELETE_ERROR=$(aws ssm delete-parameter \
+              --name "${POSTGRES_PASSWORD_PARAMETER}" \
+              --region "${AWS_REGION}" 2>&1); then
+              if ! grep -q "ParameterNotFound" <<<"${DELETE_ERROR}"; then
+                echo "ERRO: Não foi possível remover o SecureString temporário da senha PostgreSQL." >&2
+                CLEANUP_FAILED=1
+              fi
+            fi
+            unset DELETE_ERROR
+          fi
+          if [[ "${CLEANUP_FAILED}" -ne 0 ]]; then
+            exit 1
+          fi
+          echo "Material transitório de senha removido."
 
       - name: Validar manifestos GHCR (com fallback para última tag sha-*)
         id: validate-ghcr

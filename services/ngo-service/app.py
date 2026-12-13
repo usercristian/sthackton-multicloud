@@ -25,6 +25,34 @@ DB_STARTUP_MAX_ATTEMPTS = 5
 DB_STARTUP_BASE_DELAY_SECONDS = 2.0
 
 
+def _db_error_details(exc: Exception) -> tuple[str, str]:
+    """Return safe database error metadata without logging driver messages."""
+    error_class = type(exc).__name__
+    if not error_class.isidentifier():
+        error_class = "DatabaseError"
+
+    sqlstate = getattr(exc, "pgcode", None)
+    if sqlstate == "28P01" or sqlstate == "28000":
+        return error_class, "authentication_failed"
+    if sqlstate == "25006":
+        return error_class, "read_only_transaction"
+    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
+        return error_class, "connection_failure"
+
+    message = str(exc).casefold()
+    if "read-only transaction" in message or "read only transaction" in message:
+        return error_class, "read_only_transaction"
+    if "password authentication failed" in message or "scram" in message:
+        return error_class, "authentication_failed"
+    if "no encryption" in message or "ssl" in message or "tls" in message:
+        return error_class, "ssl_tls_failure"
+    if "timeout" in message or "timed out" in message:
+        return error_class, "network_timeout"
+    if "no pg_hba.conf entry" in message:
+        return error_class, "pg_hba_rejected"
+    return error_class, "database_operational_error"
+
+
 def _with_db_timeouts(
     dsn: str,
     connect_timeout: int = DB_CONNECT_TIMEOUT_SECONDS,
@@ -60,18 +88,23 @@ def init_db_pool(
             last_error = exc
             if attempt == max_attempts:
                 break
+            error_class, reason = _db_error_details(exc)
             log.warning(
-                "Falha ao conectar ao PostgreSQL (tentativa %d/%d); aguardando %.1fs.",
+                "Falha ao conectar ao PostgreSQL (tentativa %d/%d; classe=%s; motivo=%s); aguardando %.1fs.",
                 attempt,
                 max_attempts,
+                error_class,
+                reason,
                 delay,
             )
             time.sleep(delay)
             delay *= 2
+    error_class, reason = _db_error_details(last_error)
     log.critical(
-        "Erro ao conectar ao PostgreSQL após %d tentativas (%s).",
+        "Erro ao conectar ao PostgreSQL após %d tentativas (classe=%s; motivo=%s).",
         max_attempts,
-        type(last_error).__name__,
+        error_class,
+        reason,
     )
     raise last_error
 
@@ -111,9 +144,10 @@ def create_ngo():
     except psycopg2.IntegrityError:
         conn.rollback()
         return jsonify({"error": "E-mail já cadastrado"}), 409
-    except Exception as e:
+    except Exception as exc:
         conn.rollback()
-        log.error(f"Erro ao criar ONG: {e}")
+        error_class, reason = _db_error_details(exc)
+        log.error("Erro ao criar ONG (classe=%s; motivo=%s).", error_class, reason)
         return jsonify({"error": "Erro interno"}), 500
     finally:
         pool.putconn(conn)
@@ -126,8 +160,9 @@ def get_ngos():
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("SELECT * FROM ngos ORDER BY id DESC")
             return jsonify(cur.fetchall()), 200
-    except Exception as e:
-        log.error(f"Erro ao buscar ONGs: {e}")
+    except Exception as exc:
+        error_class, reason = _db_error_details(exc)
+        log.error("Erro ao buscar ONGs (classe=%s; motivo=%s).", error_class, reason)
         return jsonify({"error": "Erro interno"}), 500
     finally:
         pool.putconn(conn)

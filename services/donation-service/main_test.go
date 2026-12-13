@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -266,5 +268,52 @@ func TestPingWithRetrySucceedsAfterTransientFailures(t *testing.T) {
 	}
 	if attempts != 3 {
 		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+}
+
+func TestClassifyDatabaseFailure(t *testing.T) {
+	tests := []struct {
+		message string
+		reason  string
+	}{
+		{message: "SCRAM authentication failed", reason: "authentication_failed"},
+		{message: "connection timed out", reason: "network_timeout"},
+		{message: "server requires SSL", reason: "ssl_tls_failure"},
+		{message: "cannot execute UPDATE in a read-only transaction", reason: "read_only_transaction"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.reason, func(t *testing.T) {
+			err := errors.New(test.message)
+			if got := classifyDatabaseFailure(err); got != test.reason {
+				t.Fatalf("classifyDatabaseFailure() = %q, want %q", got, test.reason)
+			}
+		})
+	}
+}
+
+func TestLogDatabaseFailureDoesNotExposeErrorMessage(t *testing.T) {
+	const secret = "db-password-must-not-be-logged"
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	logDatabaseFailure(
+		context.Background(),
+		slog.LevelError,
+		"Falha ao conectar ao PostgreSQL.",
+		errors.New("SCRAM authentication failed for password="+secret),
+	)
+
+	logOutput := output.String()
+	if strings.Contains(logOutput, secret) {
+		t.Fatal("database error log exposed the secret")
+	}
+	if !strings.Contains(logOutput, "authentication_failed") {
+		t.Fatalf("database error log omitted its sanitized reason: %s", logOutput)
+	}
+	if !strings.Contains(logOutput, "*errors.errorString") {
+		t.Fatalf("database error log omitted its class: %s", logOutput)
 	}
 }

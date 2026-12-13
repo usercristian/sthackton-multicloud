@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,6 +33,50 @@ const (
 	dbStartupBaseBackoff = 2 * time.Second
 )
 
+func classifyDatabaseFailure(err error) string {
+	var stateErr interface{ SQLState() string }
+	if errors.As(err, &stateErr) {
+		switch state := stateErr.SQLState(); {
+		case state == "28P01" || state == "28000":
+			return "authentication_failed"
+		case state == "25006":
+			return "read_only_transaction"
+		case strings.HasPrefix(state, "08"):
+			return "connection_failure"
+		}
+	}
+
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "read-only transaction"),
+		strings.Contains(message, "read only transaction"):
+		return "read_only_transaction"
+	case strings.Contains(message, "password authentication failed"),
+		strings.Contains(message, "scram"),
+		strings.Contains(message, "authentication failed"):
+		return "authentication_failed"
+	case strings.Contains(message, "no encryption"),
+		strings.Contains(message, "ssl"),
+		strings.Contains(message, "tls"):
+		return "ssl_tls_failure"
+	case strings.Contains(message, "timeout"),
+		strings.Contains(message, "timed out"),
+		errors.Is(err, context.DeadlineExceeded):
+		return "network_timeout"
+	case strings.Contains(message, "no pg_hba.conf entry"):
+		return "pg_hba_rejected"
+	default:
+		return "database_connection_error"
+	}
+}
+
+func logDatabaseFailure(ctx context.Context, level slog.Level, message string, err error) {
+	slog.Log(ctx, level, message,
+		"error_class", fmt.Sprintf("%T", err),
+		"reason", classifyDatabaseFailure(err),
+	)
+}
+
 func pingWithRetry(ctx context.Context, ping func(context.Context) error, maxAttempts int, baseDelay time.Duration) error {
 	var lastErr error
 	delay := baseDelay
@@ -42,9 +88,11 @@ func pingWithRetry(ctx context.Context, ping func(context.Context) error, maxAtt
 			return nil
 		}
 		if attempt == maxAttempts {
+			logDatabaseFailure(ctx, slog.LevelError, "Falha final ao conectar ao PostgreSQL.", lastErr)
 			break
 		}
-		slog.Warn("Falha ao conectar ao PostgreSQL; tentando novamente.",
+		logDatabaseFailure(ctx, slog.LevelWarn, "Falha ao conectar ao PostgreSQL; tentando novamente.", lastErr)
+		slog.Warn("Nova tentativa de conexão com PostgreSQL.",
 			"attempt", attempt, "max_attempts", maxAttempts, "backoff_seconds", int(delay.Seconds()))
 		timer := time.NewTimer(delay)
 		select {
@@ -215,7 +263,7 @@ func (a *App) DonationHandler(w http.ResponseWriter, r *http.Request) {
 		).Scan(&d.ID, &d.CreatedAt)
 
 		if err != nil {
-			slog.ErrorContext(ctx, "Erro ao salvar doação.", "error", err)
+			logDatabaseFailure(ctx, slog.LevelError, "Erro ao salvar doação.", err)
 			http.Error(w, `{"error":"Erro interno"}`, http.StatusInternalServerError)
 			return
 		}
@@ -242,7 +290,7 @@ func (a *App) DonationHandler(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		rows, err := a.DB.QueryContext(queryCtx, "SELECT id, ngo_id, amount, donor_name, status, created_at FROM donations ORDER BY id DESC")
 		if err != nil {
-			slog.ErrorContext(ctx, "Erro ao consultar doações.", "error", err)
+			logDatabaseFailure(ctx, slog.LevelError, "Erro ao consultar doações.", err)
 			http.Error(w, `{"error":"Erro interno"}`, http.StatusInternalServerError)
 			return
 		}
@@ -252,7 +300,7 @@ func (a *App) DonationHandler(w http.ResponseWriter, r *http.Request) {
 		for rows.Next() {
 			var d Donation
 			if err := rows.Scan(&d.ID, &d.NgoID, &d.Amount, &d.DonorName, &d.Status, &d.CreatedAt); err != nil {
-				slog.ErrorContext(ctx, "Erro ao ler doação.", "error", err)
+				logDatabaseFailure(ctx, slog.LevelError, "Erro ao ler doação.", err)
 				http.Error(w, `{"error":"Erro interno"}`, http.StatusInternalServerError)
 				return
 			}
@@ -260,7 +308,7 @@ func (a *App) DonationHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := rows.Err(); err != nil {
-			slog.ErrorContext(ctx, "Erro ao percorrer doações.", "error", err)
+			logDatabaseFailure(ctx, slog.LevelError, "Erro ao percorrer doações.", err)
 			http.Error(w, `{"error":"Erro interno"}`, http.StatusInternalServerError)
 			return
 		}

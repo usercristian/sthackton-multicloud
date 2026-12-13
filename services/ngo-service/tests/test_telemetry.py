@@ -387,3 +387,46 @@ def test_init_db_pool_retries_and_injects_timeouts(app_module, monkeypatch):
     assert len(calls) == 3
     assert "connect_timeout=5" in calls[0]
     assert "statement_timeout" in calls[0]
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("SCRAM authentication failed", "authentication_failed"),
+        ("connection timed out", "network_timeout"),
+        ("server requires SSL", "ssl_tls_failure"),
+        ("cannot execute UPDATE in a read-only transaction", "read_only_transaction"),
+    ],
+)
+def test_db_error_details_classify_without_returning_driver_message(
+    app_module, message, reason
+):
+    error = psycopg2.OperationalError(message)
+
+    error_class, error_reason = app_module._db_error_details(error)
+
+    assert error_class == "OperationalError"
+    assert error_reason == reason
+    assert message not in error_class + error_reason
+
+
+def test_init_db_pool_logs_sanitized_authentication_failure(
+    app_module, monkeypatch, caplog
+):
+    secret = "db-password-must-not-be-logged"
+
+    def fail_pool(*args, **kwargs):
+        raise psycopg2.OperationalError(
+            f"SCRAM authentication failed for password={secret}"
+        )
+
+    monkeypatch.setattr(app_module, "SimpleConnectionPool", fail_pool)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(psycopg2.OperationalError):
+            app_module.init_db_pool(DATABASE_URL, max_attempts=1)
+
+    assert "classe=OperationalError" in caplog.text
+    assert "motivo=authentication_failed" in caplog.text
+    assert secret not in caplog.text
+    assert SECRET not in caplog.text
