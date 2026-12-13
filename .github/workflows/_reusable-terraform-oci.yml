@@ -88,7 +88,6 @@ jobs:
       OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
       OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-      OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
       OCI_CLI_REGION: ${{ inputs.oci_region }}
       TF_STATE_BUCKET: ${{ inputs.state_bucket }}
@@ -111,6 +110,77 @@ jobs:
         id: cli
         run: |
           python3 -m pip install --quiet --disable-pip-version-check oci-cli
+
+      - name: Preparar chave privada e credenciais OCI
+        id: prepare-oci-credentials
+        env:
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          : "${OCI_CLI_TENANCY:?Secret OCI_TENANCY_OCID não configurado}"
+          : "${OCI_CLI_USER:?Secret OCI_USER_OCID não configurado}"
+          : "${OCI_CLI_FINGERPRINT:?Secret OCI_FINGERPRINT não configurado}"
+          : "${OCI_CLI_KEY_CONTENT:?Secret OCI_PRIVATE_KEY não configurado}"
+          : "${OCI_CLI_COMPARTMENT:?Secret OCI_COMPARTMENT_OCID não configurado}"
+
+          OCI_DIR="${RUNNER_TEMP}/solidarytech-oci"
+          OCI_KEY_FILE="${OCI_DIR}/oci_api_key.pem"
+          OCI_CONFIG_FILE="${OCI_DIR}/config"
+          mkdir -m 700 -p "${OCI_DIR}"
+          umask 077
+
+          python3 - "${OCI_KEY_FILE}" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          key_path = Path(sys.argv[1])
+          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "")
+          normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+          if "\\n" in normalized and "\n" not in normalized.strip():
+              normalized = normalized.replace("\\n", "\n")
+          normalized = normalized.strip()
+          if not normalized:
+              raise SystemExit("ERRO: Conteúdo da chave privada OCI está vazio.")
+          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", normalized) or \
+             not re.search(r"-----END [A-Z0-9 ]*PRIVATE KEY-----", normalized):
+              raise SystemExit("ERRO: Chave privada OCI não possui cabeçalho/rodapé PEM válido.")
+
+          fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+              os.fchmod(handle.fileno(), 0o600)
+              handle.write(normalized + "\n")
+          PY
+
+          chmod 600 "${OCI_KEY_FILE}"
+          if [[ ! -s "${OCI_KEY_FILE}" ]]; then
+            echo "ERRO: Arquivo de chave privada OCI não foi gravado corretamente." >&2
+            exit 1
+          fi
+
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" \
+            "${OCI_CLI_FINGERPRINT}" \
+            "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" \
+            "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          chmod 600 "${OCI_CONFIG_FILE}"
+
+          {
+            echo "TF_VAR_private_key_path=${OCI_KEY_FILE}"
+            echo "OCI_PRIVATE_KEY_PATH=${OCI_KEY_FILE}"
+            echo "OCI_CLI_KEY_FILE=${OCI_KEY_FILE}"
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_TENANCY_OCID=${OCI_CLI_TENANCY}"
+            echo "OCI_USER_OCID=${OCI_CLI_USER}"
+            echo "OCI_FINGERPRINT=${OCI_CLI_FINGERPRINT}"
+            echo "OCI_REGION=${OCI_CLI_REGION}"
+          } >> "${GITHUB_ENV}"
+          unset OCI_CLI_KEY_CONTENT
+          echo "Chave privada PEM e arquivo de configuração OCI preparados e validados em RUNNER_TEMP."
 
       - name: Preflight do backend de state (OCI Object Storage)
         id: preflight
@@ -180,7 +250,7 @@ jobs:
         with:
           terraform_version: "1.12.0"
 
-      - name: Preparar credencial OCI, inicializar Terraform e resolver rede
+      - name: Inicializar Terraform e resolver rede OCI
         id: init
         working-directory: ${{ env.TF_WORKING_DIR }}
         env:
@@ -191,29 +261,16 @@ jobs:
         run: |
           set -euo pipefail
           set +x
-          mkdir -m 700 -p "${HOME}/.oci"
-          umask 077
-          printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${HOME}/.oci/oci_api_key.pem"
-          chmod 600 "${HOME}/.oci/oci_api_key.pem"
 
-          {
-            echo "TF_VAR_private_key_path=${HOME}/.oci/oci_api_key.pem"
-            echo "OCI_PRIVATE_KEY_PATH=${HOME}/.oci/oci_api_key.pem"
-            echo "OCI_TENANCY_OCID=${OCI_CLI_TENANCY}"
-            echo "OCI_USER_OCID=${OCI_CLI_USER}"
-            echo "OCI_FINGERPRINT=${OCI_CLI_FINGERPRINT}"
-            echo "OCI_REGION=${OCI_CLI_REGION}"
-          } >> "${GITHUB_ENV}"
-
-          if [[ "${TARGET_ENV}" == "oci-data" && -n "${DB_SECRET_ID}" ]]; then
-            echo "TF_VAR_db_secret_id=${DB_SECRET_ID}" >> "${GITHUB_ENV}"
+          if [[ -z "${TF_VAR_private_key_path:-}" || ! -s "${TF_VAR_private_key_path}" ]]; then
+            echo "ERRO: Chave privada OCI (TF_VAR_private_key_path) não disponível antes do terraform init." >&2
+            exit 1
           fi
 
-          export OCI_PRIVATE_KEY_PATH="${HOME}/.oci/oci_api_key.pem"
-          export OCI_TENANCY_OCID="${OCI_CLI_TENANCY}"
-          export OCI_USER_OCID="${OCI_CLI_USER}"
-          export OCI_FINGERPRINT="${OCI_CLI_FINGERPRINT}"
-          export OCI_REGION="${OCI_CLI_REGION}"
+          if [[ "${TARGET_ENV}" == "oci-data" && -n "${DB_SECRET_ID}" ]]; then
+            export TF_VAR_db_secret_id="${DB_SECRET_ID}"
+            echo "TF_VAR_db_secret_id=${DB_SECRET_ID}" >> "${GITHUB_ENV}"
+          fi
 
           terraform init -input=false \
             -backend-config="namespace=${{ steps.preflight.outputs.namespace || steps.preflight_pr.outputs.namespace }}" \
@@ -526,4 +583,6 @@ jobs:
 
       - name: Limpar credenciais temporárias do runner
         if: always()
-        run: rm -f -- "${HOME}/.oci/oci_api_key.pem" "${HOME}/.kube/config" /tmp/tf_apply.log /tmp/tf_apply_attempts.md
+        run: |
+          rm -rf -- "${RUNNER_TEMP}/solidarytech-oci"
+          rm -f -- "${HOME}/.oci/oci_api_key.pem" "${HOME}/.kube/config" /tmp/tf_apply.log /tmp/tf_apply_attempts.md
