@@ -16,13 +16,13 @@ generatorOptions:
 images:
   - name: ghcr.io/usercristian/sthackton-multicloud/ngo-service
     newName: ghcr.io/usercristian/sthackton-multicloud/ngo-service
-    newTag: sha-0c862aeb7c6bf193000f838e5c7d53546f04500a
-    digest: sha256:12f71c364d849c36f925a3bd779e4347ac1ebb6854c2b53befe7254ccbda3395
+    newTag: sha-f8994cdf54ff3e288fdcc2dca9fbe72e78e505e3
+    digest: sha256:d316af556edebc327e7e2896125864398054088c8787a36e9db95f1b962adda5
   - name: ghcr.io/usercristian/sthackton-multicloud/donation-service
     newName: ghcr.io/usercristian/sthackton-multicloud/donation-service
-    newTag: sha-f6b4e6adbb9278ee3b82e5b0e6288f76d0127861
-    digest: sha256:bd87cb5c6ff88c62c4ce6d9d827bec62280d1e280533148a425254fe47d6ad8a
+    newTag: sha-f8994cdf54ff3e288fdcc2dca9fbe72e78e505e3
+    digest: sha256:128ad21dcc9b06128debf6c9045072b773151e276b5a1803ed30d99a9bce3a1e
   - name: ghcr.io/usercristian/sthackton-multicloud/volunteer-service
     newName: ghcr.io/usercristian/sthackton-multicloud/volunteer-service
-    newTag: sha-f6b4e6adbb9278ee3b82e5b0e6288f76d0127861
-    digest: sha256:4b1328cd8af221d485417e9b9538098d5e1fc98436845ddf41d4e3110cdc3160
+    newTag: sha-f8994cdf54ff3e288fdcc2dca9fbe72e78e505e3
+    digest: sha256:e6a7582a5145d641d48ac3dbd76ae8b764b567e4af792751f0f5c341be3277ec
