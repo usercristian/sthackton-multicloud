@@ -386,7 +386,8 @@ def test_init_db_pool_retries_and_injects_timeouts(app_module, monkeypatch):
     assert isinstance(created, _FlakyPool)
     assert len(calls) == 3
     assert "connect_timeout=5" in calls[0]
-    assert "statement_timeout" in calls[0]
+    assert "options=-c%20statement_timeout%3D10000" in calls[0]
+    assert "-c+statement_timeout" not in calls[0]
 
 
 @pytest.mark.parametrize(
@@ -396,11 +397,14 @@ def test_init_db_pool_retries_and_injects_timeouts(app_module, monkeypatch):
         ("password authentication failed for user solidaryadmin", "auth_failed"),
         ("fe_sendauth: no password supplied", "auth_failed"),
         ("connection timed out", "network_timeout"),
+        ("timeout expired", "network_timeout"),
         ("server requires SSL", "ssl_handshake"),
         ("no pg_hba.conf entry for host 10.20.1.87, no encryption", "ssl_handshake"),
         ("connection to server at 10.20.1.143, port 5432 failed: Connection refused", "connection_refused"),
         ('could not translate host name "db.invalid": Name or service not known', "dns_resolution"),
         ('invalid dsn: missing "=" after "bad" in connection info string', "invalid_dsn"),
+        ('FATAL: unrecognized configuration parameter "+statement_timeout"', "invalid_db_option"),
+        ("canceling statement due to statement timeout", "statement_timeout"),
         ("cannot execute UPDATE in a read-only transaction", "read_only_transaction"),
     ],
 )

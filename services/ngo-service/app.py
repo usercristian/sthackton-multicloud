@@ -2,7 +2,7 @@ import logging
 import os
 import sys
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import psycopg2
 from dotenv import load_dotenv
@@ -39,8 +39,19 @@ def _db_error_details(exc: Exception) -> tuple[str, str]:
         return error_class, "auth_failed"
     if sqlstate == "25006":
         return error_class, "read_only_transaction"
+    if sqlstate == "57014":
+        return error_class, "statement_timeout"
 
     message = str(exc).casefold()
+    if any(
+        token in message
+        for token in (
+            "unrecognized configuration parameter",
+            "invalid value for parameter",
+            "invalid command-line arguments",
+        )
+    ):
+        return error_class, "invalid_db_option"
     if any(
         token in message
         for token in (
@@ -55,6 +66,8 @@ def _db_error_details(exc: Exception) -> tuple[str, str]:
         )
     ):
         return error_class, "invalid_dsn"
+    if "canceling statement due to statement timeout" in message:
+        return error_class, "statement_timeout"
     if "read-only transaction" in message or "read only transaction" in message:
         return error_class, "read_only_transaction"
     if any(
@@ -68,7 +81,16 @@ def _db_error_details(exc: Exception) -> tuple[str, str]:
         )
     ):
         return error_class, "dns_resolution"
-    if "timeout" in message or "timed out" in message:
+    if any(
+        token in message
+        for token in (
+            "timeout expired",
+            "timed out",
+            "connection timeout",
+            "connect timeout",
+            "network timeout",
+        )
+    ):
         return error_class, "network_timeout"
     if "connection refused" in message:
         return error_class, "connection_refused"
@@ -114,7 +136,13 @@ def _with_db_timeouts(
     params.setdefault("connect_timeout", str(connect_timeout))
     params.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
     return urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
+        (
+            parts.scheme,
+            parts.netloc,
+            parts.path,
+            urlencode(params, quote_via=quote),
+            parts.fragment,
+        )
     )
 
 
