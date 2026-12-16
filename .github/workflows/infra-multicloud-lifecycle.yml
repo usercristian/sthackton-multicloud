@@ -85,10 +85,143 @@ jobs:
       state_bucket: "solidarytech-tfstate-prod"
     secrets: inherit
 
+  # =========================================================================
+  # OBSERVABILIDADE (Datadog Monitors via IaC — isolado do destroy-finops):
+  # - Executa somente em plan (pull_request) ou apply; nunca em destroy-finops
+  #   ou destroy-all para preservar monitores e histórico de alertas.
+  # =========================================================================
+  observability-datadog:
+    name: Observability Datadog
+    if: github.event_name == 'pull_request' || inputs.action == 'apply'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      TF_WORKING_DIR: infra/environments/observability
+      TF_STATE_KEY: observability/terraform.tfstate
+      TF_ACTION: ${{ github.event_name == 'pull_request' && 'plan' || 'apply' }}
+    steps:
+      - name: Verificar credenciais Datadog (DD_API_KEY e DD_APP_KEY)
+        id: check-datadog-secrets
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "${DD_API_KEY:-}" || -z "${DD_APP_KEY:-}" ]]; then
+            echo "AVISO: DD_API_KEY ou DD_APP_KEY ausentes nos GitHub Secrets; provisionamento dos monitores Datadog ignorado sem bloquear a infraestrutura AWS/OCI."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          echo "Credenciais Datadog detectadas no ambiente; prosseguindo com Terraform (${TF_ACTION})."
+
+      - name: Checkout do código
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Preparar credenciais AWS para backend S3
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
+      - name: Preparar bucket S3 determinístico de state remoto
+        id: state-preflight
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          CALLER_JSON=$(aws sts get-caller-identity --output json)
+          ACCOUNT_ID=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
+          if [[ -z "${ACCOUNT_ID}" ]]; then
+            echo "ERRO: Não foi possível identificar a conta AWS via STS." >&2
+            exit 1
+          fi
+          ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
+          BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
+          unset ACCOUNT_ID CALLER_JSON
+
+          if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
+            echo "Bucket de state '${BUCKET_NAME}' não encontrado; criando privado e versionado..."
+            if [[ "${AWS_REGION}" == "us-east-1" ]]; then
+              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" >/dev/null || \
+                aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null
+            else
+              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" \
+                --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null || \
+                aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null
+            fi
+            aws s3api put-public-access-block \
+              --bucket "${BUCKET_NAME}" \
+              --public-access-block-configuration \
+                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            aws s3api put-bucket-versioning \
+              --bucket "${BUCKET_NAME}" \
+              --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption \
+              --bucket "${BUCKET_NAME}" \
+              --server-side-encryption-configuration \
+                '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+            aws s3api put-bucket-tagging \
+              --bucket "${BUCKET_NAME}" \
+              --tagging 'TagSet=[{Key=Project,Value=SolidaryTech},{Key=Environment,Value=Production},{Key=CostCenter,Value=NGO-Core},{Key=ManagedBy,Value=CI-Preflight}]'
+          fi
+          echo "state_bucket=${BUCKET_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Terraform
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Terraform Init e Validate (observability)
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="bucket=${{ steps.state-preflight.outputs.state_bucket }}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true"
+          terraform validate
+
+      - name: Terraform Plan (Datadog Monitors)
+        if: steps.check-datadog-secrets.outputs.enabled == 'true' && github.event_name == 'pull_request'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          terraform plan -input=false
+
+      - name: Terraform Apply (Datadog Monitors)
+        if: steps.check-datadog-secrets.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          terraform apply -input=false -auto-approve
+
+      - name: Limpar credenciais temporárias do runner
+        if: always()
+        run: rm -f -- "${RUNNER_TEMP}/aws-credentials"
+
   summary:
     name: Resumo Multicloud
     if: always()
-    needs: [aws-stage-1, oci-stage-1, aws-stage-2, oci-stage-2]
+    needs: [aws-stage-1, oci-stage-1, aws-stage-2, oci-stage-2, observability-datadog]
     runs-on: ubuntu-latest
     steps:
       - name: Publicar resumo consolidado multicloud
@@ -100,6 +233,7 @@ jobs:
           OCI_1: ${{ needs['oci-stage-1'].result }}
           AWS_2: ${{ needs['aws-stage-2'].result }}
           OCI_2: ${{ needs['oci-stage-2'].result }}
+          OBS_DD: ${{ needs['observability-datadog'].result }}
         run: |
           set -u
           if [[ "${ACTION}" == "apply" || "${ACTION}" == "plan" ]]; then
@@ -123,12 +257,14 @@ jobs:
             printf '| %s | `%s` |\n' "${AWS_2_LABEL}" "${AWS_2:-ignorado}"
             printf '| %s | `%s` |\n' "${OCI_1_LABEL}" "${OCI_1:-ignorado}"
             printf '| %s | `%s` |\n' "${OCI_2_LABEL}" "${OCI_2:-ignorado}"
+            printf '| Observability Datadog (%s) | `%s` |\n' "${ACTION}" "${OBS_DD:-ignorado}"
             echo
             if [[ "${ACTION}" == "destroy-finops" ]]; then
               echo "### Recursos preservados no modo destroy-finops"
               echo
               echo "- AWS: tabela DynamoDB `solidarytech-volunteers`, VPC multi-AZ, sub-redes, Security Groups, volume EBS GP3 de dados PostgreSQL e bucket S3 de state remoto."
               echo "- OCI: VCN, sub-redes, gateways, Security Lists, IAM policy do OKE, OCI Vault (`solidarytech-vault-prod`) e bucket Object Storage de state remoto (`solidarytech-tfstate-prod`)."
+              echo '- Observabilidade (Datadog): monitores versionados em `infra/environments/observability` (state `observability/terraform.tfstate`) não são destruídos no modo FinOps.'
               echo "- Registry neutro: imagens multi-arch imutáveis no GHCR (`ghcr.io`)."
               echo "- Removidos por FinOps: clusters EKS e OKE, Load Balancers, instância EC2 da réplica PostgreSQL (AWS) e instância gerenciada PostgreSQL E5 (OCI)."
               echo
