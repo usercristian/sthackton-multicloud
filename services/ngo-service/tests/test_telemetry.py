@@ -392,9 +392,15 @@ def test_init_db_pool_retries_and_injects_timeouts(app_module, monkeypatch):
 @pytest.mark.parametrize(
     ("message", "reason"),
     [
-        ("SCRAM authentication failed", "authentication_failed"),
+        ("SCRAM authentication failed", "auth_failed"),
+        ("password authentication failed for user solidaryadmin", "auth_failed"),
+        ("fe_sendauth: no password supplied", "auth_failed"),
         ("connection timed out", "network_timeout"),
-        ("server requires SSL", "ssl_tls_failure"),
+        ("server requires SSL", "ssl_handshake"),
+        ("no pg_hba.conf entry for host 10.20.1.87, no encryption", "ssl_handshake"),
+        ("connection to server at 10.20.1.143, port 5432 failed: Connection refused", "connection_refused"),
+        ('could not translate host name "db.invalid": Name or service not known', "dns_resolution"),
+        ('invalid dsn: missing "=" after "bad" in connection info string', "invalid_dsn"),
         ("cannot execute UPDATE in a read-only transaction", "read_only_transaction"),
     ],
 )
@@ -427,6 +433,21 @@ def test_init_db_pool_logs_sanitized_authentication_failure(
             app_module.init_db_pool(DATABASE_URL, max_attempts=1)
 
     assert "classe=OperationalError" in caplog.text
-    assert "motivo=authentication_failed" in caplog.text
+    assert "motivo=auth_failed" in caplog.text
     assert secret not in caplog.text
     assert SECRET not in caplog.text
+
+
+def test_init_db_pool_rejects_malformed_dsn_without_leaking_credentials(
+    app_module, caplog
+):
+    secret = "unencoded#secret@pwd"
+    malformed_dsn = f"postgresql://solidaryadmin:{secret}@10.20.1.143:badport/ngos"
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValueError):
+            app_module.init_db_pool(malformed_dsn, max_attempts=3)
+
+    assert "classe=ValueError" in caplog.text
+    assert "motivo=invalid_dsn" in caplog.text
+    assert secret not in caplog.text

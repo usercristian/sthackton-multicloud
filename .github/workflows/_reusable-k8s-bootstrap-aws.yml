@@ -248,6 +248,21 @@ jobs:
               VPC_CIDR="${FOUND_CIDR}"
             fi
           fi
+          if [[ -z "${AWS_POSTGRES_REPLICA_SG_ID:-}" ]]; then
+            AWS_POSTGRES_REPLICA_SG_ID=$(aws ec2 describe-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+              --query 'Reservations[0].Instances[0].SecurityGroups[?GroupName==`solidarytech-sg-pg-replica`].GroupId | [0]' \
+              --output text 2>/dev/null || true)
+            if [[ -z "${AWS_POSTGRES_REPLICA_SG_ID}" || "${AWS_POSTGRES_REPLICA_SG_ID}" == "None" ]]; then
+              AWS_POSTGRES_REPLICA_SG_ID=$(aws ec2 describe-instances \
+                --region "${AWS_REGION}" \
+                --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
+                --query 'Reservations[0].Instances[0].SecurityGroups[0].GroupId' \
+                --output text 2>/dev/null || true)
+            fi
+            [[ "${AWS_POSTGRES_REPLICA_SG_ID}" == "None" ]] && AWS_POSTGRES_REPLICA_SG_ID=""
+          fi
           if [[ -n "${AWS_POSTGRES_REPLICA_SG_ID:-}" ]]; then
             CIDRS_TO_AUTHORIZE=("10.20.0.0/16")
             if [[ "${VPC_CIDR}" != "10.20.0.0/16" ]]; then
@@ -286,6 +301,11 @@ jobs:
                     --region "${AWS_REGION}" \
                     --name "${EKS_CLUSTER_NAME}" \
                     --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' \
+                    --output text 2>/dev/null || true
+                  aws eks describe-cluster \
+                    --region "${AWS_REGION}" \
+                    --name "${EKS_CLUSTER_NAME}" \
+                    --query 'cluster.resourcesVpcConfig.securityGroupIds[]' \
                     --output text 2>/dev/null || true
                 fi
               } | tr '\t' '\n' | awk '/^sg-[0-9a-f]+$/ { print $1 }' | sort -u
@@ -528,6 +548,7 @@ jobs:
           ):
               raise SystemExit("Verifier SCRAM temporário em formato inválido.")
           print("SET default_transaction_read_only = off;")
+          print("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'solidaryadmin') THEN CREATE ROLE solidaryadmin WITH LOGIN; END IF; END $$;")
           print("ALTER ROLE solidaryadmin WITH LOGIN PASSWORD '" + verifier + "';")
           print("GRANT ALL PRIVILEGES ON DATABASE ngos TO solidaryadmin;")
           print("GRANT ALL PRIVILEGES ON DATABASE donations TO solidaryadmin;")
@@ -793,13 +814,7 @@ jobs:
             --update-kustomization \
             --output-json "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json"
 
-      - name: Aplicar overlay k8s/overlays/aws-primary (sync inicial GitOps/Kustomize)
-        id: apply-overlay
-        run: |
-          set -euo pipefail
-          kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone | kubectl apply -f -
-
-      - name: Sincronizar Secrets no namespace solidarytech (pós-sync Kustomize)
+      - name: Sincronizar Secrets no namespace solidarytech (pré-overlay)
         id: sync-secrets
         env:
           GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
@@ -937,7 +952,7 @@ jobs:
           fi
           echo "Arquivo temporário da senha PostgreSQL removido."
 
-      - name: Validar conectividade TCP e SSL/TLS do EKS até a réplica PostgreSQL 15
+      - name: Validar conectividade TCP, SSL/TLS e DSNs do EKS até a réplica PostgreSQL 15
         id: probe-postgres-port
         run: |
           set -euo pipefail
@@ -969,6 +984,37 @@ jobs:
             -o jsonpath='{.data.POSTGRES_HOST}' | base64 --decode)
           if [[ "${SECRET_PG_HOST}" != "${PG_PRIVATE_IP}" ]]; then
             echo "ERRO: POSTGRES_HOST no Secret solidarytech-db-secret (${SECRET_PG_HOST:-vazio}) diverge do IP privado esperado (${PG_PRIVATE_IP})." >&2
+            exit 1
+          fi
+
+          if ! kubectl -n solidarytech get secret solidarytech-db-secret -o json | \
+            python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_PORT}" <<'PY'
+          import base64
+          import json
+          import sys
+          from urllib.parse import parse_qsl, urlsplit
+
+          expected_host = sys.argv[1]
+          expected_port = int(sys.argv[2])
+          secret = json.load(sys.stdin)
+          data = secret.get("data") or {}
+          for key, expected_db in (("NGO_DATABASE_URL", "/ngos"), ("DONATION_DATABASE_URL", "/donations")):
+              raw_b64 = data.get(key)
+              if not raw_b64:
+                  raise SystemExit(f"ERRO: Chave {key} ausente em solidarytech-db-secret.")
+              uri = base64.b64decode(raw_b64).decode("utf-8")
+              try:
+                  parts = urlsplit(uri)
+                  port = parts.port
+              except ValueError as exc:
+                  raise SystemExit(f"ERRO: {key} possui formato de URI inválido.") from exc
+              params = dict(parse_qsl(parts.query, keep_blank_values=True))
+              if parts.scheme != "postgresql" or parts.hostname != expected_host or port != expected_port or parts.path != expected_db:
+                  raise SystemExit(f"ERRO: {key} não corresponde ao host privado/porta/banco esperados.")
+              if params.get("sslmode") != "require" or params.get("connect_timeout") != "10":
+                  raise SystemExit(f"ERRO: {key} deve definir sslmode=require e connect_timeout=10.")
+          PY
+          then
             exit 1
           fi
 
@@ -1019,7 +1065,7 @@ jobs:
               return 1
             fi
             if ! kubectl -n solidarytech exec "${pod_name}" -- sh -ceu \
-              'for database in ngos donations; do [ "$(PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=require PGCONNECT_TIMEOUT=3 psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$database" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]; done' \
+              '[ "$(psql "$NGO_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ] && [ "$(psql "$DONATION_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]' \
               >/dev/null 2>&1; then
               kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
               return 1
@@ -1028,24 +1074,30 @@ jobs:
           }
 
           if ! check_pg_port; then
-            echo "ERRO: Timeout ou falha de conectividade TCP/${AWS_POSTGRES_PORT} do EKS até o IP privado ${PG_PRIVATE_IP} da réplica PostgreSQL (timeout 3s). Abortando antes do rollout dos deployments." >&2
+            echo "ERRO: Timeout ou falha de conectividade TCP/${AWS_POSTGRES_PORT} do EKS até o IP privado ${PG_PRIVATE_IP} da réplica PostgreSQL (timeout 3s). Abortando antes da aplicação e rollout dos deployments." >&2
             exit 1
           fi
           if ! check_pg_ready; then
-            echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} acessível em ${PG_PRIVATE_IP}, mas handshake SSL/TLS PostgreSQL (pg_isready, timeout 3s) falhou. Abortando antes do rollout dos deployments." >&2
+            echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} acessível em ${PG_PRIVATE_IP}, mas handshake SSL/TLS PostgreSQL (pg_isready, timeout 3s) falhou. Abortando antes da aplicação e rollout dos deployments." >&2
             exit 1
           fi
           if ! check_pg_auth; then
-            echo "ERRO: PostgreSQL em ${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT} aceitou conexões SSL/TLS, mas a autenticação de solidaryadmin falhou em ngos ou donations." >&2
+            echo "ERRO: PostgreSQL em ${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT} aceitou conexões SSL/TLS, mas a autenticação via NGO_DATABASE_URL ou DONATION_DATABASE_URL falhou." >&2
             exit 1
           fi
-          echo "Conectividade TCP/${AWS_POSTGRES_PORT} (timeout 3s), SSL/TLS e autenticação PostgreSQL confirmadas contra o IP privado ${PG_PRIVATE_IP} para ngos e donations."
+          echo "Conectividade TCP/${AWS_POSTGRES_PORT} (timeout 3s), SSL/TLS, DSNs e autenticação SCRAM-SHA-256 confirmadas contra o IP privado ${PG_PRIVATE_IP} para ngos e donations."
 
-      - name: Reiniciar deployments PostgreSQL e aguardar rollouts no EKS
+      - name: Aplicar overlay k8s/overlays/aws-primary (sync inicial GitOps/Kustomize)
+        id: apply-overlay
+        run: |
+          set -euo pipefail
+          kustomize build k8s/overlays/aws-primary --load-restrictor LoadRestrictionsNone | kubectl apply -f -
+
+      - name: Reiniciar deployments e aguardar rollouts no EKS
         id: rollout-workloads
         run: |
           set -euo pipefail
-          kubectl -n solidarytech rollout restart deployment/ngo-service deployment/donation-service
+          kubectl -n solidarytech rollout restart deployment/ngo-service deployment/donation-service deployment/volunteer-service
           for deploy in ngo-service donation-service volunteer-service otel-collector; do
             if ! kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s; then
               echo "ERRO: Rollout de deployment/${deploy} no EKS excedeu o tempo limite (300s)." >&2

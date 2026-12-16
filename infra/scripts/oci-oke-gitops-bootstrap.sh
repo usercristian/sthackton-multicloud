@@ -139,8 +139,8 @@ DB_HOST="${POSTGRES_PRIVATE_IP}"
 
 DB_PASSWORD_URLENCODED=$(DB_PASSWORD="${DB_PASSWORD}" python3 -c \
   'import os; from urllib.parse import quote; print(quote(os.environ["DB_PASSWORD"], safe=""))')
-NGO_DATABASE_URL="postgresql://${POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${DB_HOST}:${POSTGRES_PORT}/ngos"
-DONATION_DATABASE_URL="postgresql://${POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${DB_HOST}:${POSTGRES_PORT}/donations"
+NGO_DATABASE_URL="postgresql://${POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${DB_HOST}:${POSTGRES_PORT}/ngos?sslmode=require&connect_timeout=10"
+DONATION_DATABASE_URL="postgresql://${POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${DB_HOST}:${POSTGRES_PORT}/donations?sslmode=require&connect_timeout=10"
 
 mkdir -p "${HOME}/.kube"
 chmod 700 "${HOME}/.kube"

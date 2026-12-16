@@ -31,25 +31,65 @@ def _db_error_details(exc: Exception) -> tuple[str, str]:
     if not error_class.isidentifier():
         error_class = "DatabaseError"
 
+    if isinstance(exc, ValueError):
+        return error_class, "invalid_dsn"
+
     sqlstate = getattr(exc, "pgcode", None)
     if sqlstate == "28P01" or sqlstate == "28000":
-        return error_class, "authentication_failed"
+        return error_class, "auth_failed"
     if sqlstate == "25006":
         return error_class, "read_only_transaction"
-    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
-        return error_class, "connection_failure"
 
     message = str(exc).casefold()
+    if any(
+        token in message
+        for token in (
+            "invalid dsn",
+            'missing "=" after',
+            "invalid uri",
+            "invalid port",
+            "missing hostname",
+            "bad uri",
+            "invalid connection option",
+            "unterminated quoted string",
+        )
+    ):
+        return error_class, "invalid_dsn"
     if "read-only transaction" in message or "read only transaction" in message:
         return error_class, "read_only_transaction"
-    if "password authentication failed" in message or "scram" in message:
-        return error_class, "authentication_failed"
-    if "no encryption" in message or "ssl" in message or "tls" in message:
-        return error_class, "ssl_tls_failure"
+    if any(
+        token in message
+        for token in (
+            "could not translate host name",
+            "name or service not known",
+            "nodename nor servname",
+            "temporary failure in name resolution",
+            "getaddrinfo",
+        )
+    ):
+        return error_class, "dns_resolution"
     if "timeout" in message or "timed out" in message:
         return error_class, "network_timeout"
-    if "no pg_hba.conf entry" in message:
-        return error_class, "pg_hba_rejected"
+    if "connection refused" in message:
+        return error_class, "connection_refused"
+    if any(
+        token in message
+        for token in ("no encryption", "ssl", "tls", "certificate", "handshake")
+    ):
+        return error_class, "ssl_handshake"
+    if any(
+        token in message
+        for token in (
+            "password authentication failed",
+            "authentication failed",
+            "scram",
+            "fe_sendauth",
+            "no pg_hba.conf entry",
+        )
+    ):
+        return error_class, "auth_failed"
+    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
+        return error_class, "connection_failure"
     return error_class, "database_operational_error"
 
 
@@ -59,9 +99,17 @@ def _with_db_timeouts(
     statement_timeout_ms: int = DB_STATEMENT_TIMEOUT_MS,
 ) -> str:
     """Attach safe connect_timeout and statement_timeout params to PostgreSQL URIs."""
+    if not isinstance(dsn, str) or not dsn.strip():
+        raise ValueError("invalid dsn")
     if not dsn.startswith(("postgres://", "postgresql://")):
         return dsn
-    parts = urlsplit(dsn)
+    try:
+        parts = urlsplit(dsn)
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("invalid dsn") from exc
+    if not parts.hostname:
+        raise ValueError("invalid dsn")
     params = dict(parse_qsl(parts.query, keep_blank_values=True))
     params.setdefault("connect_timeout", str(connect_timeout))
     params.setdefault("options", f"-c statement_timeout={statement_timeout_ms}")
@@ -76,7 +124,16 @@ def init_db_pool(
     base_delay: float = DB_STARTUP_BASE_DELAY_SECONDS,
 ):
     """Initialize PostgreSQL connection pool with bounded exponential backoff."""
-    configured_dsn = _with_db_timeouts(dsn)
+    try:
+        configured_dsn = _with_db_timeouts(dsn)
+    except ValueError as exc:
+        error_class, reason = _db_error_details(exc)
+        log.critical(
+            "Erro ao validar DSN do PostgreSQL (classe=%s; motivo=%s).",
+            error_class,
+            reason,
+        )
+        raise
     delay = base_delay
     last_error = None
     for attempt in range(1, max_attempts + 1):
@@ -86,9 +143,9 @@ def init_db_pool(
             return created_pool
         except Exception as exc:
             last_error = exc
-            if attempt == max_attempts:
-                break
             error_class, reason = _db_error_details(exc)
+            if attempt == max_attempts or reason == "invalid_dsn":
+                break
             log.warning(
                 "Falha ao conectar ao PostgreSQL (tentativa %d/%d; classe=%s; motivo=%s); aguardando %.1fs.",
                 attempt,
@@ -102,7 +159,7 @@ def init_db_pool(
     error_class, reason = _db_error_details(last_error)
     log.critical(
         "Erro ao conectar ao PostgreSQL após %d tentativas (classe=%s; motivo=%s).",
-        max_attempts,
+        attempt,
         error_class,
         reason,
     )
