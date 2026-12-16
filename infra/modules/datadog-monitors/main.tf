@@ -1,0 +1,131 @@
+locals {
+  services_scope     = "service IN (${join(",", var.monitored_services)})"
+  environments_scope = "env IN (${join(",", var.monitored_environments)})"
+  apm_scope          = "${local.services_scope},${local.environments_scope}"
+  host_check_scope   = join(",", [for env_name in var.monitored_environments : "\"env:${env_name}\""])
+
+  base_datadog_tags = sort(distinct(concat(
+    [for key, value in var.tags : "${lower(key)}:${lower(value)}"],
+    [
+      "managed_by:terraform",
+      "component:observability",
+    ]
+  )))
+}
+
+resource "datadog_monitor" "http_5xx_error_rate" {
+  name = "[SolidaryTech] Taxa de erros HTTP 5xx elevada ({{service.name}} / {{env.name}})"
+  type = "query alert"
+
+  query = "sum(last_5m):(default_zero(sum:${var.trace_metric_prefix}.errors{${local.apm_scope},http.status_class:5xx} by {service,env}.as_count()) / sum:${var.trace_metric_prefix}.hits{${local.apm_scope}} by {service,env}.as_count()) * 100 > ${var.error_rate_critical_threshold}"
+
+  message = <<-EOT
+    A proporção de respostas HTTP 5xx no serviço {{service.name}} (ambiente {{env.name}}) ultrapassou o limiar configurado nos últimos 5 minutos.
+
+    Impacto: falhas de servidor afetando requisições da plataforma SolidaryTech.
+    Ação recomendada: inspecionar logs correlacionados via trace_id, status dos pods no namespace solidarytech e saúde do PostgreSQL/DynamoDB.
+
+    {{#is_warning}}
+    Alerta de aviso: taxa de erros HTTP 5xx acima de ${var.error_rate_warning_threshold}% em {{service.name}} ({{env.name}}).
+    {{/is_warning}}
+
+    {{#is_alert}}
+    Incidente crítico: taxa de erros HTTP 5xx acima de ${var.error_rate_critical_threshold}% em {{service.name}} ({{env.name}}).
+    ${var.jira_notification_handle}
+    {{/is_alert}}
+
+    {{#is_recovery}}
+    Recuperação: taxa de erros HTTP 5xx normalizada em {{service.name}} ({{env.name}}).
+    {{/is_recovery}}
+  EOT
+
+  monitor_thresholds {
+    warning  = tostring(var.error_rate_warning_threshold)
+    critical = tostring(var.error_rate_critical_threshold)
+  }
+
+  notify_no_data      = false
+  require_full_window = false
+  include_tags        = true
+  renotify_interval   = 0
+  priority            = 1
+
+  tags = concat(local.base_datadog_tags, ["sli:availability", "signal:http_5xx"])
+}
+
+resource "datadog_monitor" "http_latency_p95" {
+  name = "[SolidaryTech] Latência HTTP p95 elevada ({{service.name}} / {{env.name}})"
+  type = "query alert"
+
+  query = "percentile(last_5m):p95:${var.trace_metric_prefix}.duration{${local.apm_scope}} by {service,env} > ${var.latency_p95_critical_seconds}"
+
+  message = <<-EOT
+    A latência p95 das requisições HTTP no serviço {{service.name}} (ambiente {{env.name}}) ultrapassou o limiar configurado nos últimos 5 minutos.
+
+    Impacto: degradação de desempenho percebida pelos usuários da plataforma SolidaryTech.
+    Ação recomendada: analisar spans lentos no Datadog APM, saturação de CPU/memória nos pods e tempo de resposta do banco de dados.
+
+    {{#is_warning}}
+    Alerta de aviso: latência p95 acima de ${var.latency_p95_warning_seconds}s em {{service.name}} ({{env.name}}).
+    {{/is_warning}}
+
+    {{#is_alert}}
+    Incidente crítico: latência p95 acima de ${var.latency_p95_critical_seconds}s em {{service.name}} ({{env.name}}).
+    ${var.jira_notification_handle}
+    {{/is_alert}}
+
+    {{#is_recovery}}
+    Recuperação: latência p95 normalizada em {{service.name}} ({{env.name}}).
+    {{/is_recovery}}
+  EOT
+
+  monitor_thresholds {
+    warning  = tostring(var.latency_p95_warning_seconds)
+    critical = tostring(var.latency_p95_critical_seconds)
+  }
+
+  notify_no_data      = false
+  require_full_window = false
+  include_tags        = true
+  renotify_interval   = 0
+  priority            = 2
+
+  tags = concat(local.base_datadog_tags, ["sli:latency", "signal:p95_duration"])
+}
+
+resource "datadog_monitor" "host_connectivity" {
+  name = "[SolidaryTech] Falha de conectividade ou host indisponível ({{host.name}})"
+  type = "service check"
+
+  query = "\"datadog.agent.up\".over(${local.host_check_scope}).by(\"host\").last(2).count_by_status()"
+
+  message = <<-EOT
+    Detectada perda de conectividade do agente/collector ou queda de nó Kubernetes no host {{host.name}}.
+
+    Impacto: possível indisponibilidade de worker node ou interrupção na coleta de telemetria do cluster ativo.
+    Ação recomendada: verificar estado dos nós Kubernetes (`kubectl get nodes`), instâncias EC2/OKE e pods do OpenTelemetry Collector.
+
+    {{#is_alert}}
+    Incidente crítico: host ou agente indisponível em {{host.name}}.
+    ${var.jira_notification_handle}
+    {{/is_alert}}
+
+    {{#is_recovery}}
+    Recuperação: conectividade restabelecida em {{host.name}}.
+    {{/is_recovery}}
+  EOT
+
+  monitor_thresholds {
+    ok       = "1"
+    warning  = "1"
+    critical = "1"
+  }
+
+  notify_no_data    = var.host_down_notify_no_data
+  no_data_timeframe = var.host_down_notify_no_data ? 10 : null
+  include_tags      = true
+  renotify_interval = 0
+  priority          = 1
+
+  tags = concat(local.base_datadog_tags, ["sli:infrastructure", "signal:host_up"])
+}
