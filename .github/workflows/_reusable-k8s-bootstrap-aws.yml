@@ -1114,9 +1114,38 @@ jobs:
           set -u
           set +x
           LB_ENDPOINT=""
+          ARGOCD_ACCESS="não instalado no AWS EKS (gerenciado no OCI OKE)"
+          GRAFANA_ACCESS="não instalado no AWS EKS (telemetria via otel-collector -> Datadog; Grafana no OCI OKE)"
+
+          resolve_ingress_route() {
+            local ns="$1"
+            local ing="$2"
+            local lb="$3"
+            local ing_json host path eff_host
+            ing_json=$(kubectl -n "${ns}" get ingress "${ing}" -o json 2>/dev/null || true)
+            [[ -z "${ing_json}" ]] && return 1
+            host=$(jq -r '.spec.rules[0].host // empty' <<<"${ing_json}" 2>/dev/null || true)
+            path=$(jq -r '.spec.rules[0].http.paths[0].path // "/"' <<<"${ing_json}" 2>/dev/null || echo "/")
+            eff_host="${host:-${lb}}"
+            [[ -z "${eff_host}" ]] && return 1
+            printf 'http://%s%s' "${eff_host}" "${path}"
+          }
+
           if [[ -f "${HOME}/.kube/config" ]]; then
             LB_ENDPOINT=$(kubectl -n traefik get service traefik -o json 2>/dev/null \
               | jq -r '[.status.loadBalancer.ingress[]? | (.hostname // .ip // empty)][0] // empty' || true)
+
+            if ARGOCD_URL=$(resolve_ingress_route argocd argocd-server "${LB_ENDPOINT}"); then
+              ARGOCD_ACCESS="\`${ARGOCD_URL}\` (Secret \`argocd/argocd-secret\`; usuário \`admin\`)"
+            elif kubectl -n argocd get service argocd-server >/dev/null 2>&1; then
+              ARGOCD_ACCESS="ClusterIP interno: \`kubectl -n argocd port-forward svc/argocd-server 8080:80\` (Secret \`argocd/argocd-secret\`)"
+            fi
+
+            if GRAFANA_URL=$(resolve_ingress_route observability grafana "${LB_ENDPOINT}"); then
+              GRAFANA_ACCESS="\`${GRAFANA_URL}\` (Secret \`observability/grafana-admin-secret\`; chaves \`admin-user\`/\`admin-password\`)"
+            elif kubectl -n observability get service kube-prometheus-stack-grafana >/dev/null 2>&1; then
+              GRAFANA_ACCESS="ClusterIP interno: \`kubectl -n observability port-forward svc/kube-prometheus-stack-grafana 3000:80\` (Secret \`observability/grafana-admin-secret\`)"
+            fi
           fi
           echo "traefik_endpoint=${LB_ENDPOINT}" >> "${GITHUB_OUTPUT}"
           {
@@ -1130,6 +1159,18 @@ jobs:
             printf '| Tabela DynamoDB | `%s` |\n' "${DYNAMODB_ACTION:-n/a}"
             printf '| Endpoint Traefik Classic LB | `%s` |\n' "${LB_ENDPOINT:-aguardando Classic Load Balancer}"
             printf '| GHCR / Datadog | `%s` / %s |\n' "${GHCR_SOURCE:-n/a}" "${DD_STATUS:-n/a}"
+            echo
+            echo "#### Endpoints e acessos — AWS EKS"
+            echo
+            if [[ -n "${LB_ENDPOINT}" ]]; then
+              printf -- '- NGO Service: `http://%s/ngos`\n' "${LB_ENDPOINT}"
+              printf -- '- Donation Service: `http://%s/donations`\n' "${LB_ENDPOINT}"
+              printf -- '- Volunteer Service: `http://%s/volunteers/1`\n' "${LB_ENDPOINT}"
+            else
+              echo '- Aplicação: aguardando endereço do Classic Load Balancer (`kubectl -n traefik get svc traefik`)'
+            fi
+            printf -- '- ArgoCD: %s\n' "${ARGOCD_ACCESS}"
+            printf -- '- Grafana: %s\n' "${GRAFANA_ACCESS}"
             echo
           } >> "${GITHUB_STEP_SUMMARY}"
 

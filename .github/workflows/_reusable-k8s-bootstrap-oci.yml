@@ -569,9 +569,40 @@ jobs:
           set -u
           set +x
           TRAEFIK_ENDPOINT=""
+          ARGOCD_ACCESS='aguardando Ingress/Service (`kubectl -n argocd port-forward svc/argocd-server 8080:80`; Secret `argocd/argocd-secret`)'
+          GRAFANA_ACCESS='aguardando sync da Application `solidarytech-observability-oci` (`kubectl -n observability port-forward svc/kube-prometheus-stack-grafana 3000:80`; Secret `observability/grafana-admin-secret`)'
+
+          resolve_ingress_route() {
+            local ns="$1"
+            local ing="$2"
+            local lb="$3"
+            local ing_json host path eff_host
+            ing_json=$(kubectl -n "${ns}" get ingress "${ing}" -o json 2>/dev/null || true)
+            [[ -z "${ing_json}" ]] && return 1
+            host=$(jq -r '.spec.rules[0].host // empty' <<<"${ing_json}" 2>/dev/null || true)
+            path=$(jq -r '.spec.rules[0].http.paths[0].path // "/"' <<<"${ing_json}" 2>/dev/null || echo "/")
+            eff_host="${host:-${lb}}"
+            [[ -z "${eff_host}" ]] && return 1
+            printf 'http://%s%s' "${eff_host}" "${path}"
+          }
+
           if [[ -f "${HOME}/.kube/config" ]]; then
             TRAEFIK_ENDPOINT=$(kubectl -n traefik get service traefik -o json 2>/dev/null \
               | jq -r '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty' || true)
+
+            if ARGOCD_URL=$(resolve_ingress_route argocd argocd-server "${TRAEFIK_ENDPOINT}"); then
+              ARGOCD_ACCESS="\`${ARGOCD_URL}\` (usuário \`admin\`; Secret \`argocd/argocd-secret\` / OCI Vault \`solidarytech-argocd-admin-password\`)"
+            elif kubectl -n argocd get service argocd-server >/dev/null 2>&1; then
+              ARGOCD_ACCESS="ClusterIP interno: \`kubectl -n argocd port-forward svc/argocd-server 8080:80\` (Secret \`argocd/argocd-secret\` / OCI Vault \`solidarytech-argocd-admin-password\`)"
+            fi
+
+            if GRAFANA_URL=$(resolve_ingress_route observability grafana "${TRAEFIK_ENDPOINT}"); then
+              GRAFANA_ACCESS="\`${GRAFANA_URL}\` (usuário \`admin\`; Secret \`observability/grafana-admin-secret\` chaves \`admin-user\`/\`admin-password\` / OCI Vault \`solidarytech-grafana-admin-password\`)"
+            elif kubectl -n observability get service kube-prometheus-stack-grafana >/dev/null 2>&1; then
+              GRAFANA_ACCESS="ClusterIP interno: \`kubectl -n observability port-forward svc/kube-prometheus-stack-grafana 3000:80\` (Secret \`observability/grafana-admin-secret\`)"
+            elif [[ -n "${TRAEFIK_ENDPOINT}" ]]; then
+              GRAFANA_ACCESS="rota prevista \`http://${TRAEFIK_ENDPOINT}/grafana\` após sync da Application \`solidarytech-observability-oci\` (fallback: \`kubectl -n observability port-forward svc/kube-prometheus-stack-grafana 3000:80\`; Secret \`observability/grafana-admin-secret\`)"
+            fi
           fi
           echo "traefik_endpoint=${TRAEFIK_ENDPOINT}" >> "${GITHUB_OUTPUT}"
           {
@@ -586,6 +617,18 @@ jobs:
             printf '| Reconciliação e Rollout Workloads | `%s` |\n' "${SYNC_STATUS:-ignorado}"
             printf '| Endpoint Traefik OKE | `%s` |\n' "${TRAEFIK_ENDPOINT:-aguardando LB}"
             printf '| OCI Vault ID | `%s` |\n' "${VAULT_ID:-n/a}"
+            echo
+            echo "#### Endpoints e acessos — OCI OKE"
+            echo
+            if [[ -n "${TRAEFIK_ENDPOINT}" ]]; then
+              printf -- '- NGO Service: `http://%s/ngos`\n' "${TRAEFIK_ENDPOINT}"
+              printf -- '- Donation Service: `http://%s/donations`\n' "${TRAEFIK_ENDPOINT}"
+              printf -- '- Volunteer Service: `http://%s/volunteers/1`\n' "${TRAEFIK_ENDPOINT}"
+            else
+              echo '- Aplicação: aguardando IP do Load Balancer Traefik (`kubectl -n traefik get svc traefik`)'
+            fi
+            printf -- '- ArgoCD: %s\n' "${ARGOCD_ACCESS}"
+            printf -- '- Grafana: %s\n' "${GRAFANA_ACCESS}"
             echo
           } >> "${GITHUB_STEP_SUMMARY}"
 
