@@ -497,7 +497,13 @@ def discover_postgres_replica(
 
     state_name = str((inst.get("State") or {}).get("Name", "") or "running").strip()
     sgs = inst.get("SecurityGroups") or []
-    sg_id = str((sgs[0] or {}).get("GroupId", "")).strip() if sgs and isinstance(sgs[0], dict) else ""
+    sg_id = ""
+    for sg in sgs:
+        if isinstance(sg, dict) and sg.get("GroupName") == "solidarytech-sg-pg-replica":
+            sg_id = str(sg.get("GroupId", "")).strip()
+            break
+    if not sg_id and sgs and isinstance(sgs[0], dict):
+        sg_id = str(sgs[0].get("GroupId", "")).strip()
 
     return {
         "instance_id": str(inst.get("InstanceId", "")),

@@ -9,6 +9,10 @@ set +x
 : "${POSTGRES_PRIVATE_IP:?Variável POSTGRES_PRIVATE_IP não definida}"
 : "${POSTGRES_ADMIN_USERNAME:?Variável POSTGRES_ADMIN_USERNAME não definida}"
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "${SCRIPT_DIR}/../.." && pwd)
+SECRET_HELPER="${REPO_ROOT}/.github/scripts/k8s-secret-helper.py"
+
 VAULT_NAME="solidarytech-vault-prod"
 GHCR_VAULT_SECRET_NAME="solidarytech-ghcr-token"
 DB_SECRET_NAME="solidarytech-postgres-password"
@@ -19,9 +23,19 @@ GHCR_USERNAME="${GHCR_USERNAME:-usercristian}"
 POSTGRES_USER="${POSTGRES_ADMIN_USERNAME}"
 POSTGRES_PORT="5432"
 
+ARGOCD_SECRET_PATCH_FILE=""
+DB_SECRET_JSON_FILE=""
+PROBE_POD=""
+
+mask_secret() {
+  local value="$1"
+  if [[ -n "${GITHUB_ACTIONS:-}" && -n "${value}" ]]; then
+    printf '::add-mask::%s\n' "${value}"
+  fi
+}
+
 cleanup() {
   unset GHCR_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN DB_PASSWORD
-  unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
   unset ARGOCD_ADMIN_PASSWORD ARGOCD_ADMIN_PASSWORD_HASH GRAFANA_ADMIN_PASSWORD
   unset GITHUB_SELF_HEALING_TOKEN
   unset DD_API_KEY DD_SITE
@@ -29,6 +43,12 @@ cleanup() {
   unset ARGOCD_SECRET_JSON
   if [[ -n "${ARGOCD_SECRET_PATCH_FILE:-}" ]]; then
     rm -f -- "${ARGOCD_SECRET_PATCH_FILE}"
+  fi
+  if [[ -n "${DB_SECRET_JSON_FILE:-}" ]]; then
+    rm -f -- "${DB_SECRET_JSON_FILE}"
+  fi
+  if [[ -n "${PROBE_POD:-}" ]]; then
+    kubectl -n solidarytech delete pod "${PROBE_POD}" --ignore-not-found >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -40,20 +60,22 @@ for command in oci jq base64 python3 helm kubectl; do
   fi
 done
 
-if ! python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' \
-  "${POSTGRES_PRIVATE_IP}" >/dev/null 2>&1; then
-  echo "ERRO: POSTGRES_PRIVATE_IP não contém um endereço IP válido." >&2
+if [[ ! -f "${SECRET_HELPER}" ]]; then
+  echo "ERRO: Helper obrigatório não encontrado: ${SECRET_HELPER}" >&2
   exit 1
 fi
+
+python3 "${SECRET_HELPER}" validate-private-ip "${POSTGRES_PRIVATE_IP}"
 
 echo "Validando cluster OKE pelo ID informado..."
 CLUSTER=$(oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster get \
   --cluster-id "${OKE_CLUSTER_ID}" \
   --query 'data')
-CLUSTER_STATE=$(jq -r '."lifecycle-state"' <<<"${CLUSTER}")
-CLUSTER_COMPARTMENT=$(jq -r '."compartment-id"' <<<"${CLUSTER}")
+[[ -n "${CLUSTER}" ]] || CLUSTER='{}'
+CLUSTER_STATE=$(jq -r '."lifecycle-state" // empty' <<<"${CLUSTER}")
+CLUSTER_COMPARTMENT=$(jq -r '."compartment-id" // empty' <<<"${CLUSTER}")
 if [[ "${CLUSTER_STATE}" != "ACTIVE" ]]; then
-  echo "ERRO: Cluster OKE não está ACTIVE (estado: ${CLUSTER_STATE})." >&2
+  echo "ERRO: Cluster OKE não está ACTIVE (estado: ${CLUSTER_STATE:-desconhecido})." >&2
   exit 1
 fi
 if [[ "${CLUSTER_COMPARTMENT}" != "${OCI_CLI_COMPARTMENT}" ]]; then
@@ -65,7 +87,8 @@ echo "Cluster OKE ativo e validado; carregando o Vault..."
 VAULTS=$(oci --auth api_key --region "${OCI_CLI_REGION}" kms management vault list \
   --compartment-id "${OCI_CLI_COMPARTMENT}" \
   --all \
-  --query 'data')
+  --query 'data' || true)
+VAULTS="${VAULTS:-[]}"
 MATCHING_VAULTS=$(jq -c --arg name "${VAULT_NAME}" \
   '[.[] | select(."display-name" == $name)]' <<<"${VAULTS}")
 VAULT_COUNT=$(jq 'length' <<<"${MATCHING_VAULTS}")
@@ -78,9 +101,10 @@ VAULT_ID=$(jq -r '.[0].id' <<<"${MATCHING_VAULTS}")
 VAULT=$(oci --auth api_key --region "${OCI_CLI_REGION}" kms management vault get \
   --vault-id "${VAULT_ID}" \
   --query 'data')
-VAULT_STATE=$(jq -r '."lifecycle-state"' <<<"${VAULT}")
+[[ -n "${VAULT}" ]] || VAULT='{}'
+VAULT_STATE=$(jq -r '."lifecycle-state" // empty' <<<"${VAULT}")
 if [[ "${VAULT_STATE}" != "ACTIVE" ]]; then
-  echo "ERRO: Vault '${VAULT_NAME}' não está ACTIVE (estado: ${VAULT_STATE})." >&2
+  echo "ERRO: Vault '${VAULT_NAME}' não está ACTIVE (estado: ${VAULT_STATE:-desconhecido})." >&2
   exit 1
 fi
 
@@ -107,6 +131,7 @@ if [[ -z "${DB_PASSWORD}" ]]; then
   echo "ERRO: Senha PostgreSQL retornada pelo Vault está vazia." >&2
   exit 1
 fi
+mask_secret "${DB_PASSWORD}"
 
 GHCR_PULL_TOKEN="${GHCR_TOKEN:-}"
 if [[ -z "${GHCR_PULL_TOKEN}" ]]; then
@@ -115,7 +140,8 @@ if [[ -z "${GHCR_PULL_TOKEN}" ]]; then
     --vault-id "${VAULT_ID}" \
     --name "${GHCR_VAULT_SECRET_NAME}" \
     --all \
-    --query 'data')
+    --query 'data' || true)
+  GHCR_VAULT_SECRETS="${GHCR_VAULT_SECRETS:-[]}"
   MATCHING_GHCR_VAULT_SECRETS=$(jq -c --arg name "${GHCR_VAULT_SECRET_NAME}" \
     '[.[] | select(."secret-name" == $name and ."lifecycle-state" == "ACTIVE")]' \
     <<<"${GHCR_VAULT_SECRETS}")
@@ -125,6 +151,7 @@ if [[ -z "${GHCR_PULL_TOKEN}" ]]; then
     exit 1
   elif [[ "${GHCR_VAULT_COUNT}" -eq 1 ]]; then
     GHCR_PULL_TOKEN=$(get_secret_value "${GHCR_VAULT_SECRET_NAME}")
+    mask_secret "${GHCR_PULL_TOKEN}"
     echo "Token GHCR carregado do OCI Vault (${GHCR_VAULT_SECRET_NAME})."
   elif [[ -n "${GHCR_FALLBACK_TOKEN:-}" ]]; then
     GHCR_PULL_TOKEN="${GHCR_FALLBACK_TOKEN}"
@@ -136,11 +163,6 @@ if [[ -z "${GHCR_PULL_TOKEN}" ]]; then
 fi
 
 DB_HOST="${POSTGRES_PRIVATE_IP}"
-
-DB_PASSWORD_URLENCODED=$(DB_PASSWORD="${DB_PASSWORD}" python3 -c \
-  'import os; from urllib.parse import quote; print(quote(os.environ["DB_PASSWORD"], safe=""))')
-NGO_DATABASE_URL="postgresql://${POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${DB_HOST}:${POSTGRES_PORT}/ngos?sslmode=require&connect_timeout=10"
-DONATION_DATABASE_URL="postgresql://${POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${DB_HOST}:${POSTGRES_PORT}/donations?sslmode=require&connect_timeout=10"
 
 mkdir -p "${HOME}/.kube"
 chmod 700 "${HOME}/.kube"
@@ -154,7 +176,7 @@ chmod 600 "${HOME}/.kube/config"
 
 API_READY=0
 for attempt in {1..36}; do
-  if kubectl get --raw='/readyz' >/dev/null; then
+  if kubectl get --raw='/readyz' >/dev/null 2>&1; then
     API_READY=1
     break
   fi
@@ -213,48 +235,126 @@ helm upgrade --install argocd argo/argo-cd \
   --set notifications.enabled=false \
   --set applicationSet.enabled=false \
   --set controller.resources.requests.cpu=100m \
-  --set controller.resources.requests.memory=256Mi \
+  --set controller.resources.memory=256Mi \
   --set controller.resources.limits.cpu=250m \
   --set controller.resources.limits.memory=512Mi \
   --set repoServer.resources.requests.cpu=100m \
-  --set repoServer.resources.requests.memory=256Mi \
+  --set repoServer.resources.memory=256Mi \
   --set repoServer.resources.limits.cpu=250m \
   --set repoServer.resources.limits.memory=512Mi \
   --set server.resources.requests.cpu=50m \
-  --set server.resources.requests.memory=128Mi \
+  --set server.resources.memory=128Mi \
   --set server.resources.limits.cpu=150m \
   --set server.resources.limits.memory=256Mi \
   --set redis.resources.requests.cpu=25m \
-  --set redis.resources.requests.memory=64Mi \
+  --set redis.resources.memory=64Mi \
   --set redis.resources.limits.cpu=100m \
   --set redis.resources.limits.memory=128Mi \
   --wait \
   --timeout 10m
 
-kubectl create namespace solidarytech --dry-run=client -o yaml | kubectl apply -f -
-kubectl create secret docker-registry ghcr-secret \
+# =====================================================================
+# ESTÁGIO 3: Namespace, Secrets com URL-encoding seguro e probe ativo
+# =====================================================================
+kubectl create namespace solidarytech --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+GHCR_PULL_TOKEN="${GHCR_PULL_TOKEN}" python3 "${SECRET_HELPER}" render-docker-secret \
   --namespace solidarytech \
-  --docker-server="ghcr.io" \
-  --docker-username="${GHCR_USERNAME}" \
-  --docker-password="${GHCR_PULL_TOKEN}" \
-  --dry-run=client \
-  -o yaml | kubectl apply -f -
+  --name ghcr-secret \
+  --server ghcr.io \
+  --username "${GHCR_USERNAME}" \
+  --password-env GHCR_PULL_TOKEN | kubectl apply -f - >/dev/null
 kubectl -n solidarytech patch serviceaccount default \
   -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' \
   >/dev/null
 kubectl -n solidarytech delete secret ocir-secret --ignore-not-found >/dev/null
-kubectl create secret generic solidarytech-db-secret \
+
+DB_PASSWORD="${DB_PASSWORD}" python3 "${SECRET_HELPER}" render-db-secret \
   --namespace solidarytech \
-  --from-literal="POSTGRES_HOST=${DB_HOST}" \
-  --from-literal="POSTGRES_PORT=${POSTGRES_PORT}" \
-  --from-literal="POSTGRES_USER=${POSTGRES_USER}" \
-  --from-literal="POSTGRES_PASSWORD=${DB_PASSWORD}" \
-  --from-literal="NGO_DATABASE_URL=${NGO_DATABASE_URL}" \
-  --from-literal="DONATION_DATABASE_URL=${DONATION_DATABASE_URL}" \
-  --dry-run=client \
-  -o yaml | kubectl apply -f -
+  --name solidarytech-db-secret \
+  --host "${DB_HOST}" \
+  --port "${POSTGRES_PORT}" \
+  --user "${POSTGRES_USER}" \
+  --password-env DB_PASSWORD | kubectl apply -f - >/dev/null
+
 unset GHCR_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN DB_PASSWORD
-unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
+
+umask 077
+DB_SECRET_JSON_FILE=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oke-db-secret.XXXXXX")
+kubectl -n solidarytech get secret solidarytech-db-secret -o json > "${DB_SECRET_JSON_FILE}"
+chmod 600 "${DB_SECRET_JSON_FILE}"
+python3 "${SECRET_HELPER}" validate-db-secret \
+  --input-file "${DB_SECRET_JSON_FILE}" \
+  --expected-host "${DB_HOST}" \
+  --expected-port "${POSTGRES_PORT}" \
+  --expected-user "${POSTGRES_USER}"
+rm -f -- "${DB_SECRET_JSON_FILE}"
+DB_SECRET_JSON_FILE=""
+
+if [[ -n "${AWS_ACCESS_KEY_ID:-}" && -n "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+  python3 "${SECRET_HELPER}" render-opaque-secret \
+    --namespace solidarytech \
+    --name solidarytech-aws-credentials \
+    --from-env AWS_ACCESS_KEY_ID=AWS_ACCESS_KEY_ID \
+    --from-env AWS_SECRET_ACCESS_KEY=AWS_SECRET_ACCESS_KEY \
+    --from-optional-env AWS_SESSION_TOKEN=AWS_SESSION_TOKEN | kubectl apply -f - >/dev/null
+  if ! kubectl -n solidarytech get secret solidarytech-aws-credentials -o json \
+    | jq -e '(.data.AWS_ACCESS_KEY_ID | length > 0) and
+        (.data.AWS_SECRET_ACCESS_KEY | length > 0) and
+        (.data.AWS_SESSION_TOKEN != null)' >/dev/null; then
+    echo "ERRO: O Secret solidarytech-aws-credentials está incompleto no namespace solidarytech." >&2
+    exit 1
+  fi
+  echo "Secret solidarytech-aws-credentials sincronizado antes do sync ArgoCD."
+fi
+
+PROBE_POD="pg-probe-oke-${GITHUB_RUN_ID:-local}-${RANDOM}"
+python3 - "${PROBE_POD}" <<'PYTHON' | kubectl apply -f - >/dev/null
+import json
+import sys
+
+print(json.dumps({
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {"name": sys.argv[1], "namespace": "solidarytech"},
+    "spec": {
+        "restartPolicy": "Never",
+        "containers": [{
+            "name": "postgres-probe",
+            "image": "docker.io/library/postgres:15-alpine",
+            "command": ["sh", "-c", "sleep 3600"],
+            "envFrom": [{"secretRef": {"name": "solidarytech-db-secret"}}],
+            "resources": {
+                "requests": {"cpu": "10m", "memory": "32Mi"},
+                "limits": {"cpu": "100m", "memory": "64Mi"},
+            },
+        }],
+    },
+}))
+PYTHON
+
+if ! kubectl -n solidarytech wait --for=condition=Ready "pod/${PROBE_POD}" --timeout=90s >/dev/null 2>&1; then
+  echo "ERRO: Pod de validação PostgreSQL no OKE não ficou Ready no prazo (90s)." >&2
+  exit 1
+fi
+if ! kubectl -n solidarytech exec "${PROBE_POD}" -- sh -ceu \
+  'nc -zv -w 3 "$POSTGRES_HOST" "$POSTGRES_PORT"' >/dev/null 2>&1; then
+  echo "ERRO: Falha de conectividade TCP/${POSTGRES_PORT} do OKE até o PostgreSQL privado ${DB_HOST}." >&2
+  exit 1
+fi
+if ! kubectl -n solidarytech exec "${PROBE_POD}" -- sh -ceu \
+  'PGSSLMODE=require pg_isready -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -t 3' >/dev/null 2>&1; then
+  echo "ERRO: Handshake SSL/TLS PostgreSQL (pg_isready) falhou no OKE contra ${DB_HOST}:${POSTGRES_PORT}." >&2
+  exit 1
+fi
+if ! kubectl -n solidarytech exec "${PROBE_POD}" -- sh -ceu \
+  '[ "$(PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=require PGCONNECT_TIMEOUT=10 psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]' \
+  >/dev/null 2>&1; then
+  echo "ERRO: Autenticação PostgreSQL via TLS falhou no OKE contra ${DB_HOST}:${POSTGRES_PORT}." >&2
+  exit 1
+fi
+kubectl -n solidarytech delete pod "${PROBE_POD}" --ignore-not-found >/dev/null 2>&1
+PROBE_POD=""
+echo "Conectividade TCP/${POSTGRES_PORT}, SSL/TLS e autenticação PostgreSQL confirmadas no OKE."
 
 kubectl rollout status deployment/argocd-server --namespace argocd --timeout=10m
 kubectl rollout status deployment/argocd-repo-server --namespace argocd --timeout=10m
@@ -266,6 +366,7 @@ if [[ -z "${ARGOCD_ADMIN_PASSWORD}" ]]; then
   echo "ERRO: A senha administrativa do ArgoCD retornada pelo Vault está vazia." >&2
   exit 1
 fi
+mask_secret "${ARGOCD_ADMIN_PASSWORD}"
 
 if ! python3 -c 'import bcrypt' >/dev/null 2>&1; then
   python3 -m pip install --quiet --disable-pip-version-check bcrypt
@@ -353,12 +454,11 @@ unset ARGOCD_SECRET_JSON
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 DD_SITE="${DD_SITE:-datadoghq.com}"
 if [[ -n "${DD_API_KEY:-}" ]]; then
-  kubectl create secret generic datadog-secret \
+  DD_API_KEY="${DD_API_KEY}" python3 "${SECRET_HELPER}" render-opaque-secret \
     --namespace observability \
-    --from-literal="api-key=${DD_API_KEY}" \
-    --from-literal="site=${DD_SITE}" \
-    --dry-run=client \
-    -o yaml | kubectl apply -f - >/dev/null
+    --name datadog-secret \
+    --from-env api-key=DD_API_KEY \
+    --from-literal "site=${DD_SITE}" | kubectl apply -f - >/dev/null
   echo "Secret Datadog sincronizado no namespace observability."
 else
   echo "Aviso: DD_API_KEY ausente; Secret datadog-secret não foi alterado."
@@ -370,25 +470,13 @@ if [[ -z "${GRAFANA_ADMIN_PASSWORD}" ]]; then
   echo "ERRO: A senha administrativa do Grafana retornada pelo Vault está vazia." >&2
   exit 1
 fi
+mask_secret "${GRAFANA_ADMIN_PASSWORD}"
 
-GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD}" python3 - <<'PY' | kubectl apply -f - >/dev/null
-import json
-import os
-
-print(json.dumps({
-    "apiVersion": "v1",
-    "kind": "Secret",
-    "metadata": {
-        "name": "grafana-admin-secret",
-        "namespace": "observability",
-    },
-    "type": "Opaque",
-    "stringData": {
-        "admin-user": "admin",
-        "admin-password": os.environ["GRAFANA_ADMIN_PASSWORD"],
-    },
-}))
-PY
+GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD}" python3 "${SECRET_HELPER}" render-opaque-secret \
+  --namespace observability \
+  --name grafana-admin-secret \
+  --from-literal admin-user=admin \
+  --from-env admin-password=GRAFANA_ADMIN_PASSWORD | kubectl apply -f - >/dev/null
 unset GRAFANA_ADMIN_PASSWORD
 
 GITHUB_SELF_HEALING_SECRETS=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret list \
@@ -396,7 +484,8 @@ GITHUB_SELF_HEALING_SECRETS=$(oci --auth api_key --region "${OCI_CLI_REGION}" va
   --vault-id "${VAULT_ID}" \
   --name "${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}" \
   --all \
-  --query 'data')
+  --query 'data' || true)
+GITHUB_SELF_HEALING_SECRETS="${GITHUB_SELF_HEALING_SECRETS:-[]}"
 MATCHING_GITHUB_SELF_HEALING_SECRETS=$(jq -c --arg name "${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}" \
   '[.[] | select(."secret-name" == $name)]' <<<"${GITHUB_SELF_HEALING_SECRETS}")
 GITHUB_SELF_HEALING_SECRET_COUNT=$(jq 'length' <<<"${MATCHING_GITHUB_SELF_HEALING_SECRETS}")
@@ -410,9 +499,10 @@ elif [[ "${GITHUB_SELF_HEALING_SECRET_COUNT}" -eq 1 ]]; then
   GITHUB_SELF_HEALING_SECRET_JSON=$(oci --auth api_key --region "${OCI_CLI_REGION}" vault secret get \
     --secret-id "${GITHUB_SELF_HEALING_SECRET_ID}" \
     --query 'data')
-  GITHUB_SELF_HEALING_SECRET_STATE=$(jq -r '."lifecycle-state"' <<<"${GITHUB_SELF_HEALING_SECRET_JSON}")
+  [[ -n "${GITHUB_SELF_HEALING_SECRET_JSON}" ]] || GITHUB_SELF_HEALING_SECRET_JSON='{}'
+  GITHUB_SELF_HEALING_SECRET_STATE=$(jq -r '."lifecycle-state" // empty' <<<"${GITHUB_SELF_HEALING_SECRET_JSON}")
   if [[ "${GITHUB_SELF_HEALING_SECRET_STATE}" != "ACTIVE" ]]; then
-    echo "ERRO: Secret '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' não está ACTIVE (estado: ${GITHUB_SELF_HEALING_SECRET_STATE})." >&2
+    echo "ERRO: Secret '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' não está ACTIVE (estado: ${GITHUB_SELF_HEALING_SECRET_STATE:-desconhecido})." >&2
     exit 1
   fi
   GITHUB_SELF_HEALING_TOKEN=$(get_secret_value "${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}")
@@ -420,6 +510,7 @@ elif [[ "${GITHUB_SELF_HEALING_SECRET_COUNT}" -eq 1 ]]; then
     echo "ERRO: O secret '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' está vazio." >&2
     exit 1
   fi
+  mask_secret "${GITHUB_SELF_HEALING_TOKEN}"
 else
   echo "Secret opcional '${GITHUB_SELF_HEALING_TOKEN_SECRET_NAME}' ausente; nenhum token será enviado ao Kubernetes."
 fi
@@ -431,23 +522,10 @@ if [[ -n "${GITHUB_SELF_HEALING_TOKEN}" || -z "${EXISTING_GITHUB_SELF_HEALING_SE
   if [[ -z "${GITHUB_SELF_HEALING_TOKEN}" ]]; then
     echo "Criando Secret placeholder sem token; GitHub dispatch ficará indisponível até cadastrar o PAT e repetir o bootstrap."
   fi
-  GITHUB_SELF_HEALING_TOKEN="${GITHUB_SELF_HEALING_TOKEN}" python3 - <<'PY' | kubectl apply -f - >/dev/null
-import json
-import os
-
-print(json.dumps({
-    "apiVersion": "v1",
-    "kind": "Secret",
-    "metadata": {
-        "name": "alertmanager-github-secret",
-        "namespace": "observability",
-    },
-    "type": "Opaque",
-    "stringData": {
-        "github-token": os.environ["GITHUB_SELF_HEALING_TOKEN"],
-    },
-}))
-PY
+  GITHUB_SELF_HEALING_TOKEN="${GITHUB_SELF_HEALING_TOKEN}" python3 "${SECRET_HELPER}" render-opaque-secret \
+    --namespace observability \
+    --name alertmanager-github-secret \
+    --from-optional-env github-token=GITHUB_SELF_HEALING_TOKEN | kubectl apply -f - >/dev/null
 elif [[ -z "${GITHUB_SELF_HEALING_TOKEN}" ]]; then
   echo "Secret Kubernetes existente preservado; o segredo opcional não está no OCI Vault."
 fi
@@ -563,6 +641,9 @@ spec:
                   number: 80
 YAML
 
+# =====================================================================
+# ESTÁGIO 4 (Parte A): Aplicar Applications ArgoCD após Secrets e probe
+# =====================================================================
 kubectl apply -f k8s/argocd/solidarytech-oci-prod.yaml
 kubectl apply -f k8s/argocd/solidarytech-observability-oci.yaml
 

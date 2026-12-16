@@ -41,7 +41,7 @@ jobs:
     outputs:
       traefik_endpoint: ${{ steps.summary.outputs.traefik_endpoint }}
       table_action: ${{ steps.aws-dynamodb.outputs.table_action }}
-      failure_reason: ${{ steps.aws-dynamodb.outputs.failure_reason }}
+      failure_reason: ${{ steps.sync-workloads.outputs.failure_reason || steps.aws-dynamodb.outputs.failure_reason }}
     env:
       AWS_REGION: us-east-1
       AWS_DEFAULT_REGION: us-east-1
@@ -50,6 +50,9 @@ jobs:
       OCI_CLI_REGION: sa-saopaulo-1
       SUPPRESS_LABEL_WARNING: "True"
     steps:
+      # =====================================================================
+      # ESTÁGIO 1: Autodescoberta e validação de pré-requisitos de nuvem
+      # =====================================================================
       - name: Checkout do código
         id: checkout
         uses: actions/checkout@v4
@@ -119,28 +122,9 @@ jobs:
           umask 077
           OCI_KEY_FILE="${HOME}/.oci/oci_api_key.pem"
           OCI_CONFIG_FILE="${HOME}/.oci/config"
-          python3 - "${OCI_KEY_FILE}" <<'PY'
-          import os
-          import re
-          import sys
-          from pathlib import Path
-
-          key_path = Path(sys.argv[1])
-          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "")
-          normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
-          if "\\n" in normalized and "\n" not in normalized.strip():
-              normalized = normalized.replace("\\n", "\n")
-          normalized = normalized.strip()
-          if not normalized:
-              raise SystemExit("ERRO: Conteúdo da chave privada OCI está vazio.")
-          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", normalized) or \
-             not re.search(r"-----END [A-Z0-9 ]*PRIVATE KEY-----", normalized):
-              raise SystemExit("ERRO: Chave privada OCI não possui cabeçalho/rodapé PEM válido.")
-          fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-              os.fchmod(handle.fileno(), 0o600)
-              handle.write(normalized + "\n")
-          PY
+          python3 .github/scripts/k8s-secret-helper.py write-pem-key \
+            --env-var OCI_CLI_KEY_CONTENT \
+            --output "${OCI_KEY_FILE}"
           chmod 600 "${OCI_KEY_FILE}"
           printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
             "${OCI_CLI_USER}" \
@@ -200,140 +184,29 @@ jobs:
             exit 1
           fi
 
+          python3 .github/scripts/k8s-secret-helper.py validate-private-ip "${POSTGRES_PRIVATE_IP}"
+
           {
             echo "OKE_CLUSTER_ID=${OKE_CLUSTER_ID}"
             echo "POSTGRES_PRIVATE_IP=${POSTGRES_PRIVATE_IP}"
             echo "POSTGRES_ADMIN_USERNAME=${POSTGRES_ADMIN_USERNAME}"
           } >> "${GITHUB_ENV}"
 
-      - name: Garantir senhas persistentes no OCI Vault
-        id: vault-preflight
-        run: chmod +x infra/scripts/oci-secrets-preflight.sh && ./infra/scripts/oci-secrets-preflight.sh
-
-      - name: Liberar temporariamente TCP/6443 do runner na Security List OCI
-        id: security-access
-        env:
-          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
-        run: |
-          set -euo pipefail
-          set +x
-          umask 077
-
-          is_ipv4() {
-            python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$1" >/dev/null 2>&1
-          }
-          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || RUNNER_IP=""
-          if ! is_ipv4 "${RUNNER_IP}"; then
-            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]') || RUNNER_IP=""
-          fi
-          if ! is_ipv4 "${RUNNER_IP}"; then
-            echo "ERRO: Não foi possível obter IPv4 público válido do runner." >&2
-            exit 1
-          fi
-          RUNNER_CIDR="${RUNNER_IP}/32"
-
-          SECURITY_LIST_ID=$(oci network security-list list \
-            --compartment-id "${OCI_CLI_COMPARTMENT}" \
-            --display-name "solidarytech-sl-public-lb" \
-            --lifecycle-state AVAILABLE \
-            --all \
-            --query 'data[0].id' \
-            --raw-output)
-          if [[ -z "${SECURITY_LIST_ID}" || "${SECURITY_LIST_ID}" == "null" ]]; then
-            echo "ERRO: Security List 'solidarytech-sl-public-lb' não encontrada." >&2
-            exit 1
-          fi
-
-          RULE_DESC="temp-gh-bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          SOURCE_FILE="${RUNNER_TEMP}/oke-bootstrap-sl-source.json"
-          UPDATE_FILE="${RUNNER_TEMP}/oke-bootstrap-sl-update.json"
-
-          {
-            echo "SECURITY_LIST_ID=${SECURITY_LIST_ID}"
-            echo "RUNNER_CIDR=${RUNNER_CIDR}"
-            echo "RUNNER_RULE_DESCRIPTION=${RULE_DESC}"
-          } >> "${GITHUB_ENV}"
-
-          OPENED=0
-          for attempt in 1 2 3; do
-            SL_JSON=$(oci network security-list get --security-list-id "${SECURITY_LIST_ID}")
-            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
-            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${SOURCE_FILE}"
-            RES=$(python3 "${SECURITY_LIST_HELPER}" add "${SOURCE_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
-            if [[ "$(jq -r '.rule_added' <<<"${RES}")" == "false" ]]; then
-              OPENED=1
-              break
-            fi
-            if oci network security-list update \
-              --security-list-id "${SECURITY_LIST_ID}" \
-              --ingress-security-rules "file://${UPDATE_FILE}" \
-              --if-match "${ETAG}" \
-              --force \
-              --wait-for-state AVAILABLE \
-              --max-wait-seconds 180 >/dev/null; then
-              OPENED=1
-              break
-            fi
-            sleep $((attempt * 5))
-          done
-          if [[ "${OPENED}" -ne 1 ]]; then
-            echo "ERRO: Não foi possível abrir acesso temporário TCP/6443." >&2
-            exit 1
-          fi
-
-      - name: Validar manifestos GHCR do overlay oci-prod
-        id: validate-ghcr
-        env:
-          GHCR_USERNAME: ${{ github.repository_owner }}
-          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
-          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          set +x
-          GHCR_PULL_TOKEN="${GHCR_READ_TOKEN:-${GHCR_FALLBACK_TOKEN:-}}"
-          export GHCR_PULL_TOKEN
-          trap 'unset GHCR_PULL_TOKEN GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN' EXIT
-          python3 .github/scripts/resolve-ghcr-images.py \
-            --kustomization k8s/overlays/oci-prod/kustomization.yaml \
-            --username "${GHCR_USERNAME}" \
-            --output-json "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json"
-          if jq -e 'any(.[]; .status == "fallback")' "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json" >/dev/null 2>&1; then
-            echo "AVISO: k8s/overlays/oci-prod/kustomization.yaml no Git aponta para tag ausente no GHCR; como o ArgoCD reconcilia a partir do Git, execute ci-apps.yml para atualizar o overlay."
-            echo "ghcr_status=fallback-requer-ci-apps" >> "${GITHUB_OUTPUT}"
-          else
-            echo "ghcr_status=verificado" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Executar bootstrap GitOps no OKE
-        id: bootstrap
-        env:
-          DD_API_KEY: ${{ secrets.DD_API_KEY }}
-          DD_SITE: datadoghq.com
-          GHCR_USERNAME: ${{ github.repository_owner }}
-          GHCR_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
-          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          chmod +x infra/scripts/oci-oke-gitops-bootstrap.sh
-          ./infra/scripts/oci-oke-gitops-bootstrap.sh
-
-      - name: Sincronizar credenciais AWS e validar tabela DynamoDB
+      - name: Validar identidade AWS e contrato da tabela DynamoDB
         id: aws-dynamodb
         run: |
           set -euo pipefail
           set +x
           FAILURE_REASON="unknown"
           ERROR_FILE=""
-          AWS_CREDENTIALS_FILE=""
           AWS_SECRET_FILE=""
           TABLE_JSON_FILE=""
           TAGS_FILE=""
           cleanup() {
             [[ -z "${ERROR_FILE}" ]] || rm -f -- "${ERROR_FILE}"
-            [[ -z "${AWS_CREDENTIALS_FILE}" ]] || rm -f -- "${AWS_CREDENTIALS_FILE}"
             [[ -z "${AWS_SECRET_FILE}" ]] || rm -f -- "${AWS_SECRET_FILE}"
             [[ -z "${TABLE_JSON_FILE}" ]] || rm -f -- "${TABLE_JSON_FILE}"
             [[ -z "${TAGS_FILE}" ]] || rm -f -- "${TAGS_FILE}"
-            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
           }
           trap cleanup EXIT
 
@@ -343,7 +216,7 @@ jobs:
             printf 'ERRO (%s): %s\n' "${FAILURE_REASON}" "$2" >&2
             exit 1
           }
-          for required_command in aws kubectl jq python3; do
+          for required_command in aws jq python3; do
             if ! command -v "${required_command}" >/dev/null 2>&1; then
               fail required_cli_missing "Comando obrigatório ausente: ${required_command}."
             fi
@@ -386,31 +259,6 @@ jobs:
           fi
           if ! jq -e '.Account and .Arn and .UserId' "${AWS_SECRET_FILE}" >/dev/null 2>&1; then
             fail authentication_failed "A resposta de identidade AWS não contém os campos esperados."
-          fi
-
-          if ! { kubectl create namespace solidarytech --dry-run=client -o yaml \
-            | kubectl apply -f -; } >/dev/null 2>"${ERROR_FILE}"; then
-            fail namespace_ensure_failed "Não foi possível garantir o namespace solidarytech no cluster."
-          fi
-
-          CONFIG_REGION=""
-          set +e
-          CONFIG_REGION=$(kubectl get configmap solidarytech-config \
-            --namespace solidarytech -o jsonpath='{.data.AWS_REGION}' 2>"${ERROR_FILE}")
-          CONFIG_GET_RC=$?
-          set -e
-          if [[ "${CONFIG_GET_RC}" -ne 0 ]]; then
-            if grep -Eqi 'NotFound|not found' "${ERROR_FILE}"; then
-              CONFIG_REGION="${EXPECTED_AWS_REGION}"
-              echo "Aviso: ConfigMap solidarytech-config ainda não existe no namespace solidarytech (cold start antes do sync inicial do ArgoCD); assumindo AWS_REGION=${CONFIG_REGION} configurada no workflow."
-            else
-              fail cluster_configuration_missing "Não foi possível consultar o ConfigMap solidarytech-config no cluster."
-            fi
-          elif [[ -z "${CONFIG_REGION}" ]]; then
-            CONFIG_REGION="${EXPECTED_AWS_REGION}"
-            echo "Aviso: ConfigMap solidarytech-config não define AWS_REGION; assumindo AWS_REGION=${CONFIG_REGION} configurada no workflow."
-          elif [[ "${CONFIG_REGION}" != "${EXPECTED_AWS_REGION}" ]]; then
-            fail region_mismatch "A região do cluster não corresponde à região AWS esperada."
           fi
 
           TABLE_NAME="solidarytech-volunteers"
@@ -509,59 +357,202 @@ jobs:
               fail "$(classify_aws_error)" "Não foi possível aplicar as tags FinOps obrigatórias."
             fi
           fi
+          printf 'table_action=%s\n' "${TABLE_ACTION}" >> "${GITHUB_OUTPUT}"
+          printf 'failure_reason=none\n' >> "${GITHUB_OUTPUT}"
+          echo "Identidade AWS e tabela DynamoDB '${TABLE_NAME}' validadas (${TABLE_ACTION})."
 
+      # =====================================================================
+      # ESTÁGIO 2 e 3: Vault, acesso seguro, Secrets, probe DB e ArgoCD
+      # =====================================================================
+      - name: Garantir senhas persistentes no OCI Vault
+        id: vault-preflight
+        run: chmod +x infra/scripts/oci-secrets-preflight.sh && ./infra/scripts/oci-secrets-preflight.sh
+
+      - name: Liberar temporariamente TCP/6443 do runner na Security List OCI
+        id: security-access
+        env:
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
           umask 077
-          AWS_CREDENTIALS_FILE=$(mktemp "${RUNNER_TEMP}/solidarytech-aws-credentials.XXXXXX")
+
+          is_ipv4() {
+            python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$1" >/dev/null 2>&1
+          }
+          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || RUNNER_IP=""
+          if ! is_ipv4 "${RUNNER_IP}"; then
+            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]') || RUNNER_IP=""
+          fi
+          if ! is_ipv4 "${RUNNER_IP}"; then
+            echo "ERRO: Não foi possível obter IPv4 público válido do runner." >&2
+            exit 1
+          fi
+          RUNNER_CIDR="${RUNNER_IP}/32"
+
+          SECURITY_LIST_ID=$(oci network security-list list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" \
+            --display-name "solidarytech-sl-public-lb" \
+            --lifecycle-state AVAILABLE \
+            --all \
+            --query 'data[0].id' \
+            --raw-output)
+          if [[ -z "${SECURITY_LIST_ID}" || "${SECURITY_LIST_ID}" == "null" ]]; then
+            echo "ERRO: Security List 'solidarytech-sl-public-lb' não encontrada." >&2
+            exit 1
+          fi
+
+          RULE_DESC="temp-gh-bootstrap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          SOURCE_FILE="${RUNNER_TEMP}/oke-bootstrap-sl-source.json"
+          UPDATE_FILE="${RUNNER_TEMP}/oke-bootstrap-sl-update.json"
+
           {
-            printf 'AWS_ACCESS_KEY_ID=%s\n' "${AWS_ACCESS_KEY_ID}"
-            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "${AWS_SECRET_ACCESS_KEY}"
-            printf 'AWS_SESSION_TOKEN=%s\n' "${AWS_SESSION_TOKEN}"
-          } > "${AWS_CREDENTIALS_FILE}"
-          chmod 600 "${AWS_CREDENTIALS_FILE}"
-          if ! kubectl create secret generic solidarytech-aws-credentials \
-            --namespace solidarytech \
-            --from-env-file="${AWS_CREDENTIALS_FILE}" \
-            --dry-run=client -o yaml | kubectl apply -f - >/dev/null; then
-            fail secret_update_failed "Não foi possível aplicar o Secret de credenciais AWS."
+            echo "SECURITY_LIST_ID=${SECURITY_LIST_ID}"
+            echo "RUNNER_CIDR=${RUNNER_CIDR}"
+            echo "RUNNER_RULE_DESCRIPTION=${RULE_DESC}"
+          } >> "${GITHUB_ENV}"
+
+          OPENED=0
+          for attempt in 1 2 3; do
+            SL_JSON=$(oci network security-list get --security-list-id "${SECURITY_LIST_ID}")
+            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${SOURCE_FILE}"
+            RES=$(python3 "${SECURITY_LIST_HELPER}" add "${SOURCE_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
+            if [[ "$(jq -r '.rule_added' <<<"${RES}")" == "false" ]]; then
+              OPENED=1
+              break
+            fi
+            if oci network security-list update \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" \
+              --if-match "${ETAG}" \
+              --force \
+              --wait-for-state AVAILABLE \
+              --max-wait-seconds 180 >/dev/null; then
+              OPENED=1
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [[ "${OPENED}" -ne 1 ]]; then
+            echo "ERRO: Não foi possível abrir acesso temporário TCP/6443." >&2
+            exit 1
           fi
-          if ! kubectl -n solidarytech get secret solidarytech-aws-credentials -o json \
-            | jq -e '(.data.AWS_ACCESS_KEY_ID | length > 0) and
-                (.data.AWS_SECRET_ACCESS_KEY | length > 0) and
-                (.data.AWS_SESSION_TOKEN != null)' >/dev/null; then
-            fail secret_validation_failed "O Secret de credenciais AWS está incompleto."
+
+      - name: Validar manifestos GHCR do overlay oci-prod
+        id: validate-ghcr
+        env:
+          GHCR_USERNAME: ${{ github.repository_owner }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          GHCR_PULL_TOKEN="${GHCR_READ_TOKEN:-${GHCR_FALLBACK_TOKEN:-}}"
+          export GHCR_PULL_TOKEN
+          trap 'unset GHCR_PULL_TOKEN GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN' EXIT
+          python3 .github/scripts/resolve-ghcr-images.py \
+            --kustomization k8s/overlays/oci-prod/kustomization.yaml \
+            --username "${GHCR_USERNAME}" \
+            --output-json "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json"
+          if jq -e 'any(.[]; .status == "fallback")' "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json" >/dev/null 2>&1; then
+            echo "AVISO: k8s/overlays/oci-prod/kustomization.yaml no Git aponta para tag ausente no GHCR; como o ArgoCD reconcilia a partir do Git, execute ci-apps.yml para atualizar o overlay."
+            echo "ghcr_status=fallback-requer-ci-apps" >> "${GITHUB_OUTPUT}"
+          else
+            echo "ghcr_status=verificado" >> "${GITHUB_OUTPUT}"
           fi
+
+      - name: Executar bootstrap GitOps, Secrets e probe PostgreSQL no OKE
+        id: bootstrap
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_SITE: datadoghq.com
+          GHCR_USERNAME: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          GHCR_FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x infra/scripts/oci-oke-gitops-bootstrap.sh
+          ./infra/scripts/oci-oke-gitops-bootstrap.sh
+
+      # =====================================================================
+      # ESTÁGIO 4: Reconciliação ArgoCD, rollout restart e verificação
+      # =====================================================================
+      - name: Sincronizar Application ArgoCD e validar rollout dos workloads
+        id: sync-workloads
+        run: |
+          set -euo pipefail
+          set +x
+          ERROR_FILE=$(mktemp "${RUNNER_TEMP}/oke-sync-error.XXXXXX")
+          cleanup() {
+            rm -f -- "${ERROR_FILE}"
+          }
+          trap cleanup EXIT
+
+          fail() {
+            printf 'failure_reason=%s\n' "$1" >> "${GITHUB_OUTPUT}"
+            printf 'ERRO (%s): %s\n' "$1" "$2" >&2
+            exit 1
+          }
+
+          EXPECTED_AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
 
           if ! kubectl -n argocd annotate application solidarytech-oci-prod \
             argocd.argoproj.io/refresh=hard --overwrite >/dev/null 2>"${ERROR_FILE}"; then
             fail argocd_refresh_failed "Não foi possível solicitar hard refresh da Application ArgoCD."
           fi
-          DEPLOY_READY=0
-          for attempt in {1..120}; do
-            if kubectl get deployment volunteer-service --namespace solidarytech >/dev/null 2>&1; then
-              DEPLOY_READY=1
-              break
-            fi
-            sleep 5
-          done
-          if [[ "${DEPLOY_READY}" -ne 1 ]]; then
-            fail deployment_missing "Deployment volunteer-service não foi sincronizado pelo ArgoCD no prazo."
-          fi
-          if ! kubectl rollout restart deployment/volunteer-service --namespace solidarytech \
-            >/dev/null 2>"${ERROR_FILE}"; then
-            fail rollout_restart_failed "Não foi possível reiniciar deployment/volunteer-service."
-          fi
-          if ! kubectl rollout status deployment/volunteer-service --namespace solidarytech --timeout=300s \
-            >/dev/null 2>"${ERROR_FILE}"; then
-            fail rollout_timeout "Rollout de volunteer-service não ficou Ready em 300 segundos."
-          fi
-          if ! kubectl -n solidarytech get deployment volunteer-service -o json \
-            | jq -e '(.status.readyReplicas // 0) >= (.spec.replicas // 1)' >/dev/null; then
-            fail rollout_not_ready "O Deployment não possui todas as réplicas Ready."
-          fi
-          printf 'table_action=%s\n' "${TABLE_ACTION}" >> "${GITHUB_OUTPUT}"
-          printf 'failure_reason=none\n' >> "${GITHUB_OUTPUT}"
-          echo "Credenciais AWS validadas; tabela DynamoDB compatível e rollout volunteer-service Ready."
 
+          for deploy in ngo-service donation-service volunteer-service; do
+            DEPLOY_READY=0
+            for attempt in {1..120}; do
+              if kubectl get deployment "${deploy}" --namespace solidarytech >/dev/null 2>&1; then
+                DEPLOY_READY=1
+                break
+              fi
+              sleep 5
+            done
+            if [[ "${DEPLOY_READY}" -ne 1 ]]; then
+              fail deployment_missing "Deployment ${deploy} não foi sincronizado pelo ArgoCD no prazo."
+            fi
+          done
+
+          CONFIG_REGION=""
+          set +e
+          CONFIG_REGION=$(kubectl get configmap solidarytech-config \
+            --namespace solidarytech -o jsonpath='{.data.AWS_REGION}' 2>"${ERROR_FILE}")
+          CONFIG_GET_RC=$?
+          set -e
+          if [[ "${CONFIG_GET_RC}" -ne 0 ]]; then
+            if grep -Eqi 'NotFound|not found' "${ERROR_FILE}"; then
+              echo "Aviso: ConfigMap solidarytech-config ainda não visível; prosseguindo com AWS_REGION=${EXPECTED_AWS_REGION}."
+            else
+              fail cluster_configuration_missing "Não foi possível consultar o ConfigMap solidarytech-config no cluster."
+            fi
+          elif [[ -n "${CONFIG_REGION}" && "${CONFIG_REGION}" != "${EXPECTED_AWS_REGION}" ]]; then
+            fail region_mismatch "A região do cluster não corresponde à região AWS esperada."
+          fi
+
+          if ! kubectl rollout restart deployment/ngo-service deployment/donation-service deployment/volunteer-service \
+            --namespace solidarytech >/dev/null 2>"${ERROR_FILE}"; then
+            fail rollout_restart_failed "Não foi possível reiniciar os deployments da aplicação."
+          fi
+
+          for deploy in ngo-service donation-service volunteer-service; do
+            if ! kubectl rollout status "deployment/${deploy}" --namespace solidarytech --timeout=300s \
+              >/dev/null 2>"${ERROR_FILE}"; then
+              fail rollout_timeout "Rollout de ${deploy} não ficou Ready em 300 segundos."
+            fi
+            if ! kubectl -n solidarytech get deployment "${deploy}" -o json \
+              | jq -e '(.status.readyReplicas // 0) >= (.spec.replicas // 1)' >/dev/null; then
+              fail rollout_not_ready "O Deployment ${deploy} não possui todas as réplicas Ready."
+            fi
+          done
+
+          printf 'failure_reason=none\n' >> "${GITHUB_OUTPUT}"
+          echo "Workloads ngo-service, donation-service e volunteer-service sincronizados e Ready no OKE."
+
+      # =====================================================================
+      # ESTÁGIO 5: Sumário e revogação/limpeza garantida
+      # =====================================================================
       - name: Gerar sumário do bootstrap OKE
         id: summary
         if: always()
@@ -571,7 +562,8 @@ jobs:
           GHCR_VALIDATION_STATUS: ${{ steps.validate-ghcr.outputs.ghcr_status }}
           AWS_DYNAMODB_STATUS: ${{ steps.aws-dynamodb.outcome }}
           AWS_TABLE_ACTION: ${{ steps.aws-dynamodb.outputs.table_action }}
-          AWS_FAILURE_REASON: ${{ steps.aws-dynamodb.outputs.failure_reason }}
+          AWS_FAILURE_REASON: ${{ steps.sync-workloads.outputs.failure_reason || steps.aws-dynamodb.outputs.failure_reason }}
+          SYNC_STATUS: ${{ steps.sync-workloads.outcome }}
           VAULT_ID: ${{ steps.vault-preflight.outputs.vault_id }}
         run: |
           set -u
@@ -588,9 +580,10 @@ jobs:
             echo "| Item | Status |"
             echo "|---|---|"
             printf '| Job OCI OKE / Bootstrap | `%s` |\n' "${JOB_STATUS}"
-            printf '| Bootstrap ArgoCD/Traefik/Secrets | `%s` (GHCR: `%s`) |\n' "${BOOTSTRAP_STATUS:-ignorado}" "${GHCR_VALIDATION_STATUS:-n/a}"
             printf '| Credenciais AWS e DynamoDB | `%s` (tabela: `%s`; causa: `%s`) |\n' \
               "${AWS_DYNAMODB_STATUS:-ignorado}" "${AWS_TABLE_ACTION:-n/a}" "${AWS_FAILURE_REASON:-n/a}"
+            printf '| Bootstrap ArgoCD/Traefik/Secrets/Probe | `%s` (GHCR: `%s`) |\n' "${BOOTSTRAP_STATUS:-ignorado}" "${GHCR_VALIDATION_STATUS:-n/a}"
+            printf '| Reconciliação e Rollout Workloads | `%s` |\n' "${SYNC_STATUS:-ignorado}"
             printf '| Endpoint Traefik OKE | `%s` |\n' "${TRAEFIK_ENDPOINT:-aguardando LB}"
             printf '| OCI Vault ID | `%s` |\n' "${VAULT_ID:-n/a}"
             echo
@@ -605,7 +598,7 @@ jobs:
           set -euo pipefail
           set +x
           cleanup_local() {
-            rm -f -- \
+            rm -rf -- \
               "${HOME}/.oci/config" \
               "${HOME}/.oci/oci_api_key.pem" \
               "${HOME}/.kube/config" \
@@ -613,7 +606,12 @@ jobs:
               "${RUNNER_TEMP}/oci-prod-ghcr-resolution.json" \
               "${RUNNER_TEMP}/oke-bootstrap-sl-source.json" \
               "${RUNNER_TEMP}/oke-bootstrap-sl-current.json" \
-              "${RUNNER_TEMP}/oke-bootstrap-sl-update.json"
+              "${RUNNER_TEMP}/oke-bootstrap-sl-update.json" \
+              "${RUNNER_TEMP}"/oke-db-secret.* \
+              "${RUNNER_TEMP}"/oke-sync-error.* \
+              "${RUNNER_TEMP}"/aws-bootstrap-error.* \
+              "${RUNNER_TEMP}"/aws-identity.* \
+              "${RUNNER_TEMP}"/aws-dynamodb-*
           }
           trap cleanup_local EXIT
 

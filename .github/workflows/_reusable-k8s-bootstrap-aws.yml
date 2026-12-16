@@ -51,6 +51,9 @@ jobs:
       GHCR_USERNAME: ${{ github.repository_owner }}
       DD_SITE: datadoghq.com
     steps:
+      # =====================================================================
+      # ESTÁGIO 1: Autodescoberta e validação de pré-requisitos de nuvem
+      # =====================================================================
       - name: Checkout do código
         id: checkout
         uses: actions/checkout@v4
@@ -75,6 +78,93 @@ jobs:
             --mode eks-bootstrap \
             --region "${AWS_REGION}"
 
+      - name: Validar contrato e tags FinOps da tabela DynamoDB
+        id: validate-dynamodb
+        run: |
+          set -euo pipefail
+          set +x
+          TABLE_NAME="solidarytech-volunteers"
+          TABLE_ACTION="validated"
+          TABLE_JSON_FILE=$(mktemp "${RUNNER_TEMP}/eks-dynamodb-table.XXXXXX")
+          TAGS_FILE=$(mktemp "${RUNNER_TEMP}/eks-dynamodb-tags.XXXXXX")
+          ERROR_FILE=$(mktemp "${RUNNER_TEMP}/eks-dynamodb-err.XXXXXX")
+          cleanup() {
+            rm -f -- "${TABLE_JSON_FILE}" "${TAGS_FILE}" "${ERROR_FILE}"
+          }
+          trap cleanup EXIT
+
+          if ! aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${AWS_REGION}" --output json \
+            >"${TABLE_JSON_FILE}" 2>"${ERROR_FILE}"; then
+            if grep -Eqi 'ResourceNotFoundException|TableNotFound' "${ERROR_FILE}"; then
+              aws dynamodb create-table \
+                --table-name "${TABLE_NAME}" \
+                --attribute-definitions AttributeName=id,AttributeType=S \
+                --key-schema AttributeName=id,KeyType=HASH \
+                --billing-mode PAY_PER_REQUEST \
+                --tags Key=Project,Value=SolidaryTech Key=Environment,Value=Production Key=CostCenter,Value=NGO-Core \
+                --region "${AWS_REGION}" >/dev/null
+              TABLE_ACTION="created"
+            else
+              echo "ERRO: Falha ao consultar tabela DynamoDB '${TABLE_NAME}'." >&2
+              exit 1
+            fi
+          fi
+
+          aws dynamodb wait table-exists --table-name "${TABLE_NAME}" --region "${AWS_REGION}"
+          aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${AWS_REGION}" --output json \
+            >"${TABLE_JSON_FILE}"
+
+          if ! jq -e '
+            (.Table.KeySchema | length) == 1 and
+            any(.Table.KeySchema[]; .AttributeName == "id" and .KeyType == "HASH") and
+            any(.Table.AttributeDefinitions[]; .AttributeName == "id" and .AttributeType == "S")
+          ' "${TABLE_JSON_FILE}" >/dev/null 2>&1; then
+            echo "ERRO: Tabela DynamoDB '${TABLE_NAME}' não corresponde ao contrato id/S." >&2
+            exit 1
+          fi
+
+          TABLE_BILLING_MODE=$(jq -r '.Table.BillingModeSummary.BillingMode // empty' "${TABLE_JSON_FILE}")
+          if [[ -z "${TABLE_BILLING_MODE}" || "${TABLE_BILLING_MODE}" == "PROVISIONED" ]]; then
+            echo "Tabela DynamoDB '${TABLE_NAME}' com BillingMode=${TABLE_BILLING_MODE:-PROVISIONED}; migrando para PAY_PER_REQUEST..."
+            aws dynamodb update-table \
+              --table-name "${TABLE_NAME}" \
+              --billing-mode PAY_PER_REQUEST \
+              --region "${AWS_REGION}" >/dev/null
+            aws dynamodb wait table-exists --table-name "${TABLE_NAME}" --region "${AWS_REGION}"
+            aws dynamodb describe-table --table-name "${TABLE_NAME}" --region "${AWS_REGION}" --output json \
+              >"${TABLE_JSON_FILE}"
+            TABLE_ACTION="${TABLE_ACTION}_billing_mode_updated"
+          fi
+
+          if ! jq -e '
+            .Table.TableStatus == "ACTIVE" and
+            .Table.BillingModeSummary.BillingMode == "PAY_PER_REQUEST"
+          ' "${TABLE_JSON_FILE}" >/dev/null 2>&1; then
+            echo "ERRO: Tabela DynamoDB '${TABLE_NAME}' não está ACTIVE com PAY_PER_REQUEST." >&2
+            exit 1
+          fi
+
+          TABLE_ARN=$(jq -r '.Table.TableArn // empty' "${TABLE_JSON_FILE}")
+          aws dynamodb list-tags-of-resource --resource-arn "${TABLE_ARN}" --region "${AWS_REGION}" --output json \
+            >"${TAGS_FILE}"
+          if ! jq -e '
+            ([.Tags[]? | select(
+              (.Key == "Project" and .Value == "SolidaryTech") or
+              (.Key == "Environment" and .Value == "Production") or
+              (.Key == "CostCenter" and .Value == "NGO-Core")
+            )] | length) == 3
+          ' "${TAGS_FILE}" >/dev/null 2>&1; then
+            aws dynamodb tag-resource \
+              --resource-arn "${TABLE_ARN}" \
+              --tags Key=Project,Value=SolidaryTech Key=Environment,Value=Production Key=CostCenter,Value=NGO-Core \
+              --region "${AWS_REGION}" >/dev/null
+          fi
+          echo "table_action=${TABLE_ACTION}" >> "${GITHUB_OUTPUT}"
+          echo "Tabela DynamoDB '${TABLE_NAME}' validada (${TABLE_ACTION}; id/S; PAY_PER_REQUEST)."
+
+      # =====================================================================
+      # ESTÁGIO 2: Credenciais, recuperação do cluster e sincronização do DB
+      # =====================================================================
       - name: Preparar senha PostgreSQL para bootstrap EKS
         id: prepare-postgres-password
         env:
@@ -112,14 +202,19 @@ jobs:
           elif [[ -n "${OCI_CLI_TENANCY:-}" && -n "${OCI_CLI_USER:-}" && \
                   -n "${OCI_CLI_FINGERPRINT:-}" && -n "${OCI_CLI_KEY_CONTENT:-}" && \
                   -n "${OCI_CLI_COMPARTMENT:-}" ]]; then
-            python3 -m pip install --quiet --disable-pip-version-check oci-cli
+            if ! command -v oci >/dev/null 2>&1; then
+              python3 -m pip install --quiet --disable-pip-version-check oci-cli
+            fi
             OCI_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/eks-oci-vault.XXXXXX")
             chmod 700 "${OCI_TMP_DIR}"
             umask 077
-            printf '%s\n' "${OCI_CLI_KEY_CONTENT}" > "${OCI_TMP_DIR}/oci_api_key.pem"
+            python3 .github/scripts/k8s-secret-helper.py write-pem-key \
+              --env-var OCI_CLI_KEY_CONTENT \
+              --output "${OCI_TMP_DIR}/oci_api_key.pem"
             printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
               "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
               "${OCI_CLI_REGION}" "${OCI_TMP_DIR}/oci_api_key.pem" > "${OCI_TMP_DIR}/config"
+            chmod 600 "${OCI_TMP_DIR}/config"
             VAULT_ID=$(oci --config-file "${OCI_TMP_DIR}/config" --auth api_key --region "${OCI_CLI_REGION}" \
               kms management vault list --compartment-id "${OCI_CLI_COMPARTMENT}" --all \
               --query 'data[?"display-name"==`solidarytech-vault-prod` && "lifecycle-state"==`ACTIVE`] | [0].id' \
@@ -157,7 +252,199 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "Senha PostgreSQL resolvida e armazenada no arquivo temporário protegido do runner."
 
-      - name: Garantir réplica PostgreSQL 15 ativa e TCP/5432 liberado na VPC
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.32.2
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Setup Go para Kustomize
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: services/donation-service/go.mod
+
+      - name: Instalar Kustomize
+        run: |
+          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
+          go install sigs.k8s.io/kustomize/kustomize/v5@v5.6.0
+
+      - name: Configurar kubeconfig no EKS e validar API
+        id: eks-access
+        run: |
+          set -euo pipefail
+          set +x
+          mkdir -p "${HOME}/.kube"
+          chmod 700 "${HOME}/.kube"
+          aws eks update-kubeconfig \
+            --region "${AWS_REGION}" \
+            --name "${EKS_CLUSTER_NAME}" \
+            --kubeconfig "${HOME}/.kube/config" >/dev/null
+          chmod 600 "${HOME}/.kube/config"
+
+          API_READY=0
+          for attempt in $(seq 1 30); do
+            if kubectl get --raw='/readyz' >/dev/null 2>&1; then
+              API_READY=1
+              break
+            fi
+            sleep 5
+          done
+          if [[ "${API_READY}" -ne 1 ]]; then
+            echo "ERRO: API do EKS não ficou pronta em 150 segundos." >&2
+            exit 1
+          fi
+
+      - name: Recuperar nós EC2, limpar nós fantasmas e aguardar Ready
+        id: eks-nodes-ready
+        run: |
+          set -euo pipefail
+          set +x
+
+          # 1. Reiniciar instâncias EC2 do cluster que estejam em estado stopped (ex.: após expiração de 4h do Learner Lab)
+          mapfile -t STOPPED_INSTANCES < <(
+            aws ec2 describe-instances \
+              --region "${AWS_REGION}" \
+              --filters \
+                "Name=tag:eks:cluster-name,Values=${EKS_CLUSTER_NAME}" \
+                "Name=instance-state-name,Values=stopped" \
+              --query 'Reservations[].Instances[].InstanceId' \
+              --output text | tr '\t' '\n' | awk 'NF && $1 != "None"'
+          )
+          if [[ "${#STOPPED_INSTANCES[@]}" -gt 0 ]]; then
+            echo "Encontrada(s) ${#STOPPED_INSTANCES[@]} instância(s) EC2 em estado stopped no cluster '${EKS_CLUSTER_NAME}'; iniciando..."
+            aws ec2 start-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${STOPPED_INSTANCES[@]}" >/dev/null
+            aws ec2 wait instance-running \
+              --region "${AWS_REGION}" \
+              --instance-ids "${STOPPED_INSTANCES[@]}"
+            echo "Instâncias EC2 iniciadas e em estado running."
+          else
+            echo "Nenhuma instância EC2 em estado stopped encontrada para o cluster '${EKS_CLUSTER_NAME}'."
+          fi
+
+          # 2. Remover objetos Node fantasmas em estado Unknown / unreachable cujas instâncias EC2 não existem ou foram terminadas
+          NODES_JSON=$(kubectl get nodes -o json)
+          mapfile -t UNKNOWN_NODES < <(
+            jq -r '
+              .items[]
+              | select(
+                  any(.status.conditions[]?; .type == "Ready" and (.status == "Unknown" or .reason == "NodeStatusUnknown"))
+                  or any(.spec.taints[]?; .key == "node.kubernetes.io/unreachable")
+                )
+              | [.metadata.name, (.spec.providerID // "")]
+              | @tsv
+            ' <<<"${NODES_JSON}"
+          )
+          DELETED_GHOSTS=0
+          STUCK_RUNNING_INSTANCES=()
+          for entry in "${UNKNOWN_NODES[@]}"; do
+            [[ -z "${entry}" ]] && continue
+            IFS=$'\t' read -r NODE_NAME PROVIDER_ID <<<"${entry}"
+            INSTANCE_ID="${PROVIDER_ID##*/}"
+            if [[ ! "${INSTANCE_ID}" =~ ^i-[0-9a-f]+$ ]]; then
+              echo "Aviso: Nó '${NODE_NAME}' em estado Unknown sem InstanceId válido no providerID; preservado para inspeção."
+              continue
+            fi
+            INSTANCE_STATE=$(aws ec2 describe-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${INSTANCE_ID}" \
+              --query 'Reservations[0].Instances[0].State.Name' \
+              --output text 2>/dev/null || echo "not-found")
+            if [[ -z "${INSTANCE_STATE}" || "${INSTANCE_STATE}" == "None" || \
+                  "${INSTANCE_STATE}" == "not-found" || "${INSTANCE_STATE}" == "terminated" || \
+                  "${INSTANCE_STATE}" == "shutting-down" ]]; then
+              echo "Removendo nó fantasma '${NODE_NAME}' (EC2 '${INSTANCE_ID}' em estado '${INSTANCE_STATE:-not-found}')."
+              kubectl delete node "${NODE_NAME}" --ignore-not-found
+              DELETED_GHOSTS=$((DELETED_GHOSTS + 1))
+            elif [[ "${INSTANCE_STATE}" == "running" ]]; then
+              JUST_STARTED=0
+              for started_id in "${STOPPED_INSTANCES[@]}"; do
+                [[ "${started_id}" == "${INSTANCE_ID}" ]] && JUST_STARTED=1
+              done
+              if [[ "${JUST_STARTED}" -eq 0 ]]; then
+                STUCK_RUNNING_INSTANCES+=("${INSTANCE_ID}")
+              fi
+              echo "Nó '${NODE_NAME}' em estado Unknown corresponde à instância EC2 '${INSTANCE_ID}' (${INSTANCE_STATE}); aguardando kubelet."
+            else
+              echo "Nó '${NODE_NAME}' em estado Unknown corresponde à instância EC2 '${INSTANCE_ID}' (${INSTANCE_STATE}); aguardando transição."
+            fi
+          done
+
+          # 2b. Se algum nó preso em Unknown já estava running antes desta execução, aguarda 30s e reinicia a EC2 se continuar Unknown
+          if [[ "${#STUCK_RUNNING_INSTANCES[@]}" -gt 0 ]]; then
+            sleep 30
+            REBOOT_IDS=()
+            for inst_id in "${STUCK_RUNNING_INSTANCES[@]}"; do
+              STILL_UNKNOWN=$(kubectl get nodes -o json | jq -r --arg id "${inst_id}" '
+                [.items[]
+                  | select((.spec.providerID // "") | endswith("/" + $id))
+                  | select(
+                      any(.status.conditions[]?; .type == "Ready" and (.status == "Unknown" or .reason == "NodeStatusUnknown"))
+                      or any(.spec.taints[]?; .key == "node.kubernetes.io/unreachable")
+                    )
+                ] | length
+              ')
+              if [[ "${STILL_UNKNOWN:-0}" -gt 0 ]]; then
+                REBOOT_IDS+=("${inst_id}")
+              fi
+            done
+            if [[ "${#REBOOT_IDS[@]}" -gt 0 ]]; then
+              echo "Reiniciando ${#REBOOT_IDS[@]} instância(s) EC2 presa(s) em NodeStatusUnknown..."
+              aws ec2 reboot-instances --region "${AWS_REGION}" --instance-ids "${REBOOT_IDS[@]}" >/dev/null
+              aws ec2 wait instance-status-ok --region "${AWS_REGION}" --instance-ids "${REBOOT_IDS[@]}" || true
+            fi
+          fi
+
+          # 3. Aguardar Node Groups ficarem ACTIVE e todos os nós ativos atingirem Ready (timeout 360s)
+          mapfile -t NODEGROUPS < <(
+            aws eks list-nodegroups \
+              --region "${AWS_REGION}" \
+              --cluster-name "${EKS_CLUSTER_NAME}" \
+              --query 'nodegroups[]' \
+              --output text | tr '\t' '\n' | awk 'NF && $1 != "None"'
+          )
+          for ng in "${NODEGROUPS[@]}"; do
+            echo "Aguardando Node Group '${ng}' ficar ACTIVE..."
+            aws eks wait nodegroup-active \
+              --region "${AWS_REGION}" \
+              --cluster-name "${EKS_CLUSTER_NAME}" \
+              --nodegroup-name "${ng}"
+          done
+
+          NODES_PRESENT=0
+          for attempt in $(seq 1 36); do
+            CURRENT_NODES=$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d '[:space:]')
+            if [[ "${CURRENT_NODES:-0}" -gt 0 ]]; then
+              NODES_PRESENT=1
+              break
+            fi
+            echo "Aguardando registro de nós ativos no EKS (tentativa ${attempt}/36)..."
+            sleep 5
+          done
+          if [[ "${NODES_PRESENT}" -ne 1 ]]; then
+            echo "ERRO: Nenhum nó ativo registrado no cluster EKS após 180 segundos." >&2
+            exit 1
+          fi
+
+          if ! kubectl wait --for=condition=Ready nodes --all --timeout=360s; then
+            echo "ERRO: Nem todos os nós ativos do EKS atingiram Ready em 360 segundos." >&2
+            kubectl get nodes -o wide || true
+            kubectl get events -A --sort-by=.lastTimestamp | tail -n 15 || true
+            exit 1
+          fi
+
+          NODE_COUNT=$(kubectl get nodes --no-headers | wc -l | tr -d '[:space:]')
+          {
+            echo "node_count=${NODE_COUNT}"
+            echo "deleted_ghosts=${DELETED_GHOSTS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Garantir réplica PostgreSQL 15 ativa, TCP/5432 liberado e SCRAM sincronizado
         id: ensure-postgres-replica
         run: |
           set -euo pipefail
@@ -179,26 +466,13 @@ jobs:
             aws ec2 wait instance-running \
               --region "${AWS_REGION}" \
               --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}"
-            REFRESHED_IP=$(aws ec2 describe-instances \
-              --region "${AWS_REGION}" \
-              --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
-              --query 'Reservations[0].Instances[0].PrivateIpAddress' \
-              --output text)
-            if [[ -n "${REFRESHED_IP}" && "${REFRESHED_IP}" != "None" ]]; then
-              AWS_POSTGRES_REPLICA_PRIVATE_IP="${REFRESHED_IP}"
-              AWS_POSTGRES_REPLICA_HOST="${REFRESHED_IP}"
-              {
-                echo "AWS_POSTGRES_REPLICA_PRIVATE_IP=${REFRESHED_IP}"
-                echo "AWS_POSTGRES_REPLICA_HOST=${REFRESHED_IP}"
-              } >> "${GITHUB_ENV}"
-            fi
             echo "Instância EC2 da réplica PostgreSQL iniciada e running."
           fi
           aws ec2 wait instance-running \
             --region "${AWS_REGION}" \
             --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}"
 
-          # 1b. Confirmar IP privado da instância EC2 em execução e exportar deterministicamente em GITHUB_ENV
+          # 1b. Confirmar IP privado da instância EC2 em execução e exportar deterministicamente em GITHUB_ENV/GITHUB_OUTPUT
           CURRENT_PRIVATE_IP=$(aws ec2 describe-instances \
             --region "${AWS_REGION}" \
             --instance-ids "${AWS_POSTGRES_REPLICA_INSTANCE_ID}" \
@@ -209,32 +483,17 @@ jobs:
           else
             PG_PRIVATE_IP="${AWS_POSTGRES_REPLICA_PRIVATE_IP:-${AWS_POSTGRES_REPLICA_HOST:-}}"
           fi
-          if ! python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" <<'PY'
-          import ipaddress
-          import sys
+          python3 .github/scripts/k8s-secret-helper.py validate-private-ip \
+            "${PG_PRIVATE_IP}" \
+            --public-ip "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}"
 
-          candidate = sys.argv[1].strip()
-          public_ip = sys.argv[2].strip()
-          if not candidate:
-              raise SystemExit("ERRO: IP privado da réplica PostgreSQL não pôde ser resolvido.")
-          try:
-              addr = ipaddress.IPv4Address(candidate)
-          except ValueError:
-              raise SystemExit(f"ERRO: IP '{candidate}' da réplica PostgreSQL não é um IPv4 válido.")
-          if not addr.is_private:
-              raise SystemExit(f"ERRO: IP '{candidate}' da réplica PostgreSQL não é privado; recusando uso de IP público.")
-          if public_ip and candidate == public_ip:
-              raise SystemExit("ERRO: IP resolvido coincide com o IP público da EC2 PostgreSQL.")
-          PY
-          then
-            exit 1
-          fi
           AWS_POSTGRES_REPLICA_PRIVATE_IP="${PG_PRIVATE_IP}"
           AWS_POSTGRES_REPLICA_HOST="${PG_PRIVATE_IP}"
           {
             echo "AWS_POSTGRES_REPLICA_PRIVATE_IP=${PG_PRIVATE_IP}"
             echo "AWS_POSTGRES_REPLICA_HOST=${PG_PRIVATE_IP}"
           } >> "${GITHUB_ENV}"
+          echo "postgres_replica_host=${PG_PRIVATE_IP}" >> "${GITHUB_OUTPUT}"
 
           # 2. Garantir regras idempotentes TCP/5432 (CIDR 10.20.0.0/16 / VPC e Security Groups dos worker nodes EKS)
           VPC_CIDR="10.20.0.0/16"
@@ -359,8 +618,6 @@ jobs:
 
           umask 077
           SSM_TMP_DIR=$(mktemp -d "${RUNNER_TEMP}/solidarytech-scram.XXXXXX")
-          # Mantém POSTGRES_PASSWORD_FILE até sync-secrets (último consumidor); a remoção ocorre em
-          # sync-secrets (trap cleanup EXIT) e nos steps de limpeza if: always().
           cleanup_ssm() {
             unset ENCRYPTED_VERIFIER SCRAM_CIPHERTEXT
             if [[ -n "${SSM_TMP_DIR}" ]]; then
@@ -587,198 +844,6 @@ jobs:
           wait_for_ssm_command "${CMD_ID}"
           echo "Réplica PostgreSQL disponível; senha e privilégios da role solidaryadmin sincronizados."
 
-      - name: Setup kubectl
-        uses: azure/setup-kubectl@v4
-        with:
-          version: v1.32.2
-
-      - name: Setup Helm
-        uses: azure/setup-helm@v4
-        with:
-          version: v3.16.4
-
-      - name: Setup Go para Kustomize
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: services/donation-service/go.mod
-
-      - name: Instalar Kustomize
-        run: |
-          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
-          go install sigs.k8s.io/kustomize/kustomize/v5@v5.6.0
-
-      - name: Configurar kubeconfig no EKS e validar API
-        id: eks-access
-        run: |
-          set -euo pipefail
-          set +x
-          mkdir -p "${HOME}/.kube"
-          chmod 700 "${HOME}/.kube"
-          aws eks update-kubeconfig \
-            --region "${AWS_REGION}" \
-            --name "${EKS_CLUSTER_NAME}" \
-            --kubeconfig "${HOME}/.kube/config" >/dev/null
-          chmod 600 "${HOME}/.kube/config"
-
-          API_READY=0
-          for attempt in $(seq 1 30); do
-            if kubectl get --raw='/readyz' >/dev/null 2>&1; then
-              API_READY=1
-              break
-            fi
-            sleep 5
-          done
-          if [[ "${API_READY}" -ne 1 ]]; then
-            echo "ERRO: API do EKS não ficou pronta em 150 segundos." >&2
-            exit 1
-          fi
-
-      - name: Recuperar nós EC2, limpar nós fantasmas e aguardar Ready
-        id: eks-nodes-ready
-        run: |
-          set -euo pipefail
-          set +x
-
-          # 1. Reiniciar instâncias EC2 do cluster que estejam em estado stopped (ex.: após expiração de 4h do Learner Lab)
-          mapfile -t STOPPED_INSTANCES < <(
-            aws ec2 describe-instances \
-              --region "${AWS_REGION}" \
-              --filters \
-                "Name=tag:eks:cluster-name,Values=${EKS_CLUSTER_NAME}" \
-                "Name=instance-state-name,Values=stopped" \
-              --query 'Reservations[].Instances[].InstanceId' \
-              --output text | tr '\t' '\n' | awk 'NF && $1 != "None"'
-          )
-          if [[ "${#STOPPED_INSTANCES[@]}" -gt 0 ]]; then
-            echo "Encontrada(s) ${#STOPPED_INSTANCES[@]} instância(s) EC2 em estado stopped no cluster '${EKS_CLUSTER_NAME}'; iniciando..."
-            aws ec2 start-instances \
-              --region "${AWS_REGION}" \
-              --instance-ids "${STOPPED_INSTANCES[@]}" >/dev/null
-            aws ec2 wait instance-running \
-              --region "${AWS_REGION}" \
-              --instance-ids "${STOPPED_INSTANCES[@]}"
-            echo "Instâncias EC2 iniciadas e em estado running."
-          else
-            echo "Nenhuma instância EC2 em estado stopped encontrada para o cluster '${EKS_CLUSTER_NAME}'."
-          fi
-
-          # 2. Remover objetos Node fantasmas em estado Unknown / unreachable cujas instâncias EC2 não existem ou foram terminadas
-          NODES_JSON=$(kubectl get nodes -o json)
-          mapfile -t UNKNOWN_NODES < <(
-            jq -r '
-              .items[]
-              | select(
-                  any(.status.conditions[]?; .type == "Ready" and (.status == "Unknown" or .reason == "NodeStatusUnknown"))
-                  or any(.spec.taints[]?; .key == "node.kubernetes.io/unreachable")
-                )
-              | [.metadata.name, (.spec.providerID // "")]
-              | @tsv
-            ' <<<"${NODES_JSON}"
-          )
-          DELETED_GHOSTS=0
-          STUCK_RUNNING_INSTANCES=()
-          for entry in "${UNKNOWN_NODES[@]}"; do
-            [[ -z "${entry}" ]] && continue
-            IFS=$'\t' read -r NODE_NAME PROVIDER_ID <<<"${entry}"
-            INSTANCE_ID="${PROVIDER_ID##*/}"
-            if [[ ! "${INSTANCE_ID}" =~ ^i-[0-9a-f]+$ ]]; then
-              echo "Aviso: Nó '${NODE_NAME}' em estado Unknown sem InstanceId válido no providerID; preservado para inspeção."
-              continue
-            fi
-            INSTANCE_STATE=$(aws ec2 describe-instances \
-              --region "${AWS_REGION}" \
-              --instance-ids "${INSTANCE_ID}" \
-              --query 'Reservations[0].Instances[0].State.Name' \
-              --output text 2>/dev/null || echo "not-found")
-            if [[ -z "${INSTANCE_STATE}" || "${INSTANCE_STATE}" == "None" || \
-                  "${INSTANCE_STATE}" == "not-found" || "${INSTANCE_STATE}" == "terminated" || \
-                  "${INSTANCE_STATE}" == "shutting-down" ]]; then
-              echo "Removendo nó fantasma '${NODE_NAME}' (EC2 '${INSTANCE_ID}' em estado '${INSTANCE_STATE:-not-found}')."
-              kubectl delete node "${NODE_NAME}" --ignore-not-found
-              DELETED_GHOSTS=$((DELETED_GHOSTS + 1))
-            elif [[ "${INSTANCE_STATE}" == "running" ]]; then
-              JUST_STARTED=0
-              for started_id in "${STOPPED_INSTANCES[@]}"; do
-                [[ "${started_id}" == "${INSTANCE_ID}" ]] && JUST_STARTED=1
-              done
-              if [[ "${JUST_STARTED}" -eq 0 ]]; then
-                STUCK_RUNNING_INSTANCES+=("${INSTANCE_ID}")
-              fi
-              echo "Nó '${NODE_NAME}' em estado Unknown corresponde à instância EC2 '${INSTANCE_ID}' (${INSTANCE_STATE}); aguardando kubelet."
-            else
-              echo "Nó '${NODE_NAME}' em estado Unknown corresponde à instância EC2 '${INSTANCE_ID}' (${INSTANCE_STATE}); aguardando transição."
-            fi
-          done
-
-          # 2b. Se algum nó preso em Unknown já estava running antes desta execução, aguarda 30s e reinicia a EC2 se continuar Unknown
-          if [[ "${#STUCK_RUNNING_INSTANCES[@]}" -gt 0 ]]; then
-            sleep 30
-            REBOOT_IDS=()
-            for inst_id in "${STUCK_RUNNING_INSTANCES[@]}"; do
-              STILL_UNKNOWN=$(kubectl get nodes -o json | jq -r --arg id "${inst_id}" '
-                [.items[]
-                  | select((.spec.providerID // "") | endswith("/" + $id))
-                  | select(
-                      any(.status.conditions[]?; .type == "Ready" and (.status == "Unknown" or .reason == "NodeStatusUnknown"))
-                      or any(.spec.taints[]?; .key == "node.kubernetes.io/unreachable")
-                    )
-                ] | length
-              ')
-              if [[ "${STILL_UNKNOWN:-0}" -gt 0 ]]; then
-                REBOOT_IDS+=("${inst_id}")
-              fi
-            done
-            if [[ "${#REBOOT_IDS[@]}" -gt 0 ]]; then
-              echo "Reiniciando ${#REBOOT_IDS[@]} instância(s) EC2 presa(s) em NodeStatusUnknown..."
-              aws ec2 reboot-instances --region "${AWS_REGION}" --instance-ids "${REBOOT_IDS[@]}" >/dev/null
-              aws ec2 wait instance-status-ok --region "${AWS_REGION}" --instance-ids "${REBOOT_IDS[@]}" || true
-            fi
-          fi
-
-          # 3. Aguardar Node Groups ficarem ACTIVE e todos os nós ativos atingirem Ready (timeout 360s)
-          mapfile -t NODEGROUPS < <(
-            aws eks list-nodegroups \
-              --region "${AWS_REGION}" \
-              --cluster-name "${EKS_CLUSTER_NAME}" \
-              --query 'nodegroups[]' \
-              --output text | tr '\t' '\n' | awk 'NF && $1 != "None"'
-          )
-          for ng in "${NODEGROUPS[@]}"; do
-            echo "Aguardando Node Group '${ng}' ficar ACTIVE..."
-            aws eks wait nodegroup-active \
-              --region "${AWS_REGION}" \
-              --cluster-name "${EKS_CLUSTER_NAME}" \
-              --nodegroup-name "${ng}"
-          done
-
-          NODES_PRESENT=0
-          for attempt in $(seq 1 36); do
-            CURRENT_NODES=$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d '[:space:]')
-            if [[ "${CURRENT_NODES:-0}" -gt 0 ]]; then
-              NODES_PRESENT=1
-              break
-            fi
-            echo "Aguardando registro de nós ativos no EKS (tentativa ${attempt}/36)..."
-            sleep 5
-          done
-          if [[ "${NODES_PRESENT}" -ne 1 ]]; then
-            echo "ERRO: Nenhum nó ativo registrado no cluster EKS após 180 segundos." >&2
-            exit 1
-          fi
-
-          if ! kubectl wait --for=condition=Ready nodes --all --timeout=360s; then
-            echo "ERRO: Nem todos os nós ativos do EKS atingiram Ready em 360 segundos." >&2
-            kubectl get nodes -o wide || true
-            kubectl get events -A --sort-by=.lastTimestamp | tail -n 15 || true
-            exit 1
-          fi
-
-          NODE_COUNT=$(kubectl get nodes --no-headers | wc -l | tr -d '[:space:]')
-          {
-            echo "node_count=${NODE_COUNT}"
-            echo "deleted_ghosts=${DELETED_GHOSTS}"
-          } >> "${GITHUB_OUTPUT}"
-
       - name: Instalar Traefik via Helm (Classic Load Balancer in-tree)
         id: install-traefik
         run: |
@@ -814,6 +879,9 @@ jobs:
             --update-kustomization \
             --output-json "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json"
 
+      # =====================================================================
+      # ESTÁGIO 3: Namespace, Secrets com URL-encoding seguro e probe ativo
+      # =====================================================================
       - name: Sincronizar Secrets no namespace solidarytech (pré-overlay)
         id: sync-secrets
         env:
@@ -825,14 +893,9 @@ jobs:
           set -euo pipefail
           set +x
 
-          AWS_CREDS_ENV_FILE=""
           POSTGRES_PASSWORD_FILE="${POSTGRES_PASSWORD_FILE:-${RUNNER_TEMP}/solidarytech-pg-pass.tmp}"
           cleanup() {
-            unset GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN
-            unset RESOLVED_DB_PASSWORD
-            unset DB_PASSWORD_URLENCODED NGO_DATABASE_URL DONATION_DATABASE_URL
-            unset DD_API_KEY
-            [[ -n "${AWS_CREDS_ENV_FILE}" ]] && rm -f -- "${AWS_CREDS_ENV_FILE}"
+            unset GHCR_READ_TOKEN GHCR_FALLBACK_TOKEN GHCR_PULL_TOKEN DD_API_KEY
             if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
               rm -f -- "${POSTGRES_PASSWORD_FILE}"
             fi
@@ -847,13 +910,13 @@ jobs:
             GHCR_PULL_TOKEN="${GHCR_FALLBACK_TOKEN:-}"
             GHCR_TOKEN_SOURCE="GITHUB_TOKEN-ephemeral"
           fi
-          kubectl create secret docker-registry ghcr-secret \
+          export GHCR_PULL_TOKEN
+          python3 .github/scripts/k8s-secret-helper.py render-docker-secret \
             --namespace solidarytech \
-            --docker-server="ghcr.io" \
-            --docker-username="${GHCR_USERNAME}" \
-            --docker-password="${GHCR_PULL_TOKEN}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
+            --name ghcr-secret \
+            --server ghcr.io \
+            --username "${GHCR_USERNAME}" \
+            --password-env GHCR_PULL_TOKEN | kubectl apply -f - >/dev/null
           kubectl -n solidarytech patch serviceaccount default \
             -p '{"imagePullSecrets":[{"name":"ghcr-secret"}]}' >/dev/null
 
@@ -861,68 +924,32 @@ jobs:
             echo "ERRO: Arquivo temporário da senha PostgreSQL não está disponível ou está vazio." >&2
             exit 1
           fi
-          RESOLVED_DB_PASSWORD=$(<"${POSTGRES_PASSWORD_FILE}")
 
           PG_PRIVATE_IP="${AWS_POSTGRES_REPLICA_PRIVATE_IP:-${AWS_POSTGRES_REPLICA_HOST:-}}"
-          if ! python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" <<'PY'
-          import ipaddress
-          import sys
-
-          candidate = sys.argv[1].strip()
-          public_ip = sys.argv[2].strip()
-          if not candidate:
-              raise SystemExit("ERRO: AWS_POSTGRES_REPLICA_PRIVATE_IP está vazio.")
-          try:
-              addr = ipaddress.IPv4Address(candidate)
-          except ValueError:
-              raise SystemExit(f"ERRO: Host PostgreSQL '{candidate}' não é um endereço IPv4 válido.")
-          if not addr.is_private:
-              raise SystemExit(f"ERRO: Host PostgreSQL '{candidate}' não é um IP privado; recusando uso de IP público.")
-          if public_ip and candidate == public_ip:
-              raise SystemExit("ERRO: Host PostgreSQL coincide com o IP público da EC2; recusando configuração.")
-          PY
-          then
-            exit 1
-          fi
-
-          DB_PASSWORD_URLENCODED=$(RESOLVED_DB_PASSWORD="${RESOLVED_DB_PASSWORD}" python3 -c \
-            'import os; from urllib.parse import quote; print(quote(os.environ["RESOLVED_DB_PASSWORD"], safe=""))')
-          NGO_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/ngos?sslmode=require&connect_timeout=10"
-          DONATION_DATABASE_URL="postgresql://${AWS_POSTGRES_USER}:${DB_PASSWORD_URLENCODED}@${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT}/donations?sslmode=require&connect_timeout=10"
-
-          kubectl create secret generic solidarytech-db-secret \
+          python3 .github/scripts/k8s-secret-helper.py render-db-secret \
             --namespace solidarytech \
-            --from-literal="POSTGRES_HOST=${PG_PRIVATE_IP}" \
-            --from-literal="POSTGRES_PORT=${AWS_POSTGRES_PORT}" \
-            --from-literal="POSTGRES_USER=${AWS_POSTGRES_USER}" \
-            --from-literal="POSTGRES_PASSWORD=${RESOLVED_DB_PASSWORD}" \
-            --from-literal="NGO_DATABASE_URL=${NGO_DATABASE_URL}" \
-            --from-literal="DONATION_DATABASE_URL=${DONATION_DATABASE_URL}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
+            --name solidarytech-db-secret \
+            --host "${PG_PRIVATE_IP}" \
+            --port "${AWS_POSTGRES_PORT}" \
+            --user "${AWS_POSTGRES_USER}" \
+            --password-file "${POSTGRES_PASSWORD_FILE}" \
+            --public-ip "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" | kubectl apply -f - >/dev/null
 
-          umask 077
-          AWS_CREDS_ENV_FILE=$(mktemp "${RUNNER_TEMP}/eks-aws-creds.XXXXXX")
-          {
-            printf 'AWS_ACCESS_KEY_ID=%s\n' "${AWS_ACCESS_KEY_ID}"
-            printf 'AWS_SECRET_ACCESS_KEY=%s\n' "${AWS_SECRET_ACCESS_KEY}"
-            [[ -n "${AWS_SESSION_TOKEN:-}" ]] && printf 'AWS_SESSION_TOKEN=%s\n' "${AWS_SESSION_TOKEN}"
-          } > "${AWS_CREDS_ENV_FILE}"
-          chmod 600 "${AWS_CREDS_ENV_FILE}"
-          kubectl create secret generic solidarytech-aws-credentials \
+          python3 .github/scripts/k8s-secret-helper.py render-opaque-secret \
             --namespace solidarytech \
-            --from-env-file="${AWS_CREDS_ENV_FILE}" \
-            --dry-run=client \
-            -o yaml | kubectl apply -f - >/dev/null
+            --name solidarytech-aws-credentials \
+            --from-env AWS_ACCESS_KEY_ID=AWS_ACCESS_KEY_ID \
+            --from-env AWS_SECRET_ACCESS_KEY=AWS_SECRET_ACCESS_KEY \
+            --from-optional-env AWS_SESSION_TOKEN=AWS_SESSION_TOKEN | kubectl apply -f - >/dev/null
 
           DD_SECRET_STATUS="não alterado (DD_API_KEY ausente)"
           if [[ -n "${DD_API_KEY:-}" ]]; then
-            kubectl create secret generic datadog-secret \
+            export DD_API_KEY
+            python3 .github/scripts/k8s-secret-helper.py render-opaque-secret \
               --namespace solidarytech \
-              --from-literal="api-key=${DD_API_KEY}" \
-              --from-literal="site=${DD_SITE}" \
-              --dry-run=client \
-              -o yaml | kubectl apply -f - >/dev/null
+              --name datadog-secret \
+              --from-env api-key=DD_API_KEY \
+              --from-literal "site=${DD_SITE}" | kubectl apply -f - >/dev/null
             DD_SECRET_STATUS="sincronizado (site=${DD_SITE})"
           fi
 
@@ -959,81 +986,29 @@ jobs:
           set +x
 
           PG_PRIVATE_IP="${AWS_POSTGRES_REPLICA_PRIVATE_IP:-${AWS_POSTGRES_REPLICA_HOST:-}}"
-          if ! python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}" <<'PY'
-          import ipaddress
-          import sys
+          python3 .github/scripts/k8s-secret-helper.py validate-private-ip \
+            "${PG_PRIVATE_IP}" \
+            --public-ip "${AWS_POSTGRES_REPLICA_PUBLIC_IP:-}"
 
-          candidate = sys.argv[1].strip()
-          public_ip = sys.argv[2].strip()
-          if not candidate:
-              raise SystemExit("ERRO: AWS_POSTGRES_REPLICA_PRIVATE_IP não definido para validação de conectividade.")
-          try:
-              addr = ipaddress.IPv4Address(candidate)
-          except ValueError:
-              raise SystemExit(f"ERRO: Endereço PostgreSQL '{candidate}' não é IPv4 válido.")
-          if not addr.is_private:
-              raise SystemExit(f"ERRO: Endereço PostgreSQL '{candidate}' não é um IP privado.")
-          if public_ip and candidate == public_ip:
-              raise SystemExit("ERRO: Endereço PostgreSQL coincide com o IP público da EC2.")
-          PY
-          then
-            exit 1
-          fi
-
-          SECRET_PG_HOST=$(kubectl -n solidarytech get secret solidarytech-db-secret \
-            -o jsonpath='{.data.POSTGRES_HOST}' | base64 --decode)
-          if [[ "${SECRET_PG_HOST}" != "${PG_PRIVATE_IP}" ]]; then
-            echo "ERRO: POSTGRES_HOST no Secret solidarytech-db-secret (${SECRET_PG_HOST:-vazio}) diverge do IP privado esperado (${PG_PRIVATE_IP})." >&2
-            exit 1
-          fi
-
-          if ! kubectl -n solidarytech get secret solidarytech-db-secret -o json | \
-            python3 - "${PG_PRIVATE_IP}" "${AWS_POSTGRES_PORT}" <<'PY'
-          import base64
-          import json
-          import sys
-          from urllib.parse import parse_qsl, urlsplit
-
-          expected_host = sys.argv[1]
-          expected_port = int(sys.argv[2])
-          secret = json.load(sys.stdin)
-          data = secret.get("data") or {}
-          for key, expected_db in (("NGO_DATABASE_URL", "/ngos"), ("DONATION_DATABASE_URL", "/donations")):
-              raw_b64 = data.get(key)
-              if not raw_b64:
-                  raise SystemExit(f"ERRO: Chave {key} ausente em solidarytech-db-secret.")
-              uri = base64.b64decode(raw_b64).decode("utf-8")
-              try:
-                  parts = urlsplit(uri)
-                  port = parts.port
-              except ValueError as exc:
-                  raise SystemExit(f"ERRO: {key} possui formato de URI inválido.") from exc
-              params = dict(parse_qsl(parts.query, keep_blank_values=True))
-              if parts.scheme != "postgresql" or parts.hostname != expected_host or port != expected_port or parts.path != expected_db:
-                  raise SystemExit(f"ERRO: {key} não corresponde ao host privado/porta/banco esperados.")
-              if params.get("sslmode") != "require" or params.get("connect_timeout") != "10":
-                  raise SystemExit(f"ERRO: {key} deve definir sslmode=require e connect_timeout=10.")
-          PY
-          then
-            exit 1
-          fi
-
-          check_pg_port() {
-            kubectl -n solidarytech run "pg-port-check-${GITHUB_RUN_ID}-$RANDOM" \
-              --rm -i --restart=Never \
-              --image=docker.io/library/busybox:1.36 \
-              --command -- nc -zv -w 3 "${PG_PRIVATE_IP}" "${AWS_POSTGRES_PORT}" >/dev/null 2>&1
+          umask 077
+          SECRET_JSON_FILE=$(mktemp "${RUNNER_TEMP}/pg-db-secret-eks.XXXXXX")
+          PROBE_POD="pg-probe-${GITHUB_RUN_ID}-${RANDOM}"
+          cleanup_probe() {
+            rm -f -- "${SECRET_JSON_FILE}"
+            kubectl -n solidarytech delete pod "${PROBE_POD}" --ignore-not-found >/dev/null 2>&1 || true
           }
-          check_pg_ready() {
-            kubectl -n solidarytech run "pg-ready-check-${GITHUB_RUN_ID}-$RANDOM" \
-              --rm -i --restart=Never \
-              --image=docker.io/library/postgres:15-alpine \
-              --command -- env PGSSLMODE=require pg_isready \
-                -h "${PG_PRIVATE_IP}" -p "${AWS_POSTGRES_PORT}" -t 3 >/dev/null 2>&1
-          }
-          check_pg_auth() {
-            local pod_name="pg-auth-check-${GITHUB_RUN_ID}-$RANDOM"
-            if ! python3 - "${pod_name}" <<'PYTHON' | kubectl apply -f - >/dev/null
+          trap cleanup_probe EXIT
+
+          kubectl -n solidarytech get secret solidarytech-db-secret -o json > "${SECRET_JSON_FILE}"
+          chmod 600 "${SECRET_JSON_FILE}"
+          python3 .github/scripts/k8s-secret-helper.py validate-db-secret \
+            --input-file "${SECRET_JSON_FILE}" \
+            --expected-host "${PG_PRIVATE_IP}" \
+            --expected-port "${AWS_POSTGRES_PORT}" \
+            --expected-user "${AWS_POSTGRES_USER}"
+          rm -f -- "${SECRET_JSON_FILE}"
+
+          python3 - "${PROBE_POD}" <<'PYTHON' | kubectl apply -f - >/dev/null
           import json
           import sys
 
@@ -1044,7 +1019,7 @@ jobs:
               "spec": {
                   "restartPolicy": "Never",
                   "containers": [{
-                      "name": "postgres-auth-check",
+                      "name": "postgres-probe",
                       "image": "docker.io/library/postgres:15-alpine",
                       "command": ["sh", "-c", "sleep 3600"],
                       "envFrom": [{"secretRef": {"name": "solidarytech-db-secret"}}],
@@ -1056,37 +1031,36 @@ jobs:
               },
           }))
           PYTHON
-            then
-              return 1
-            fi
-            if ! kubectl -n solidarytech wait --for=condition=Ready \
-              "pod/${pod_name}" --timeout=90s >/dev/null 2>&1; then
-              kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
-              return 1
-            fi
-            if ! kubectl -n solidarytech exec "${pod_name}" -- sh -ceu \
-              '[ "$(psql "$NGO_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ] && [ "$(psql "$DONATION_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]' \
-              >/dev/null 2>&1; then
-              kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
-              return 1
-            fi
-            kubectl -n solidarytech delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1
-          }
 
-          if ! check_pg_port; then
-            echo "ERRO: Timeout ou falha de conectividade TCP/${AWS_POSTGRES_PORT} do EKS até o IP privado ${PG_PRIVATE_IP} da réplica PostgreSQL (timeout 3s). Abortando antes da aplicação e rollout dos deployments." >&2
+          if ! kubectl -n solidarytech wait --for=condition=Ready "pod/${PROBE_POD}" --timeout=90s >/dev/null 2>&1; then
+            echo "ERRO: Pod de validação PostgreSQL não ficou Ready no prazo (90s)." >&2
             exit 1
           fi
-          if ! check_pg_ready; then
-            echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} acessível em ${PG_PRIVATE_IP}, mas handshake SSL/TLS PostgreSQL (pg_isready, timeout 3s) falhou. Abortando antes da aplicação e rollout dos deployments." >&2
+
+          if ! kubectl -n solidarytech exec "${PROBE_POD}" -- sh -ceu \
+            'nc -zv -w 3 "$POSTGRES_HOST" "$POSTGRES_PORT"' >/dev/null 2>&1; then
+            echo "ERRO: Timeout ou falha de conectividade TCP/${AWS_POSTGRES_PORT} do EKS até o IP privado ${PG_PRIVATE_IP} da réplica PostgreSQL (timeout 3s)." >&2
             exit 1
           fi
-          if ! check_pg_auth; then
-            echo "ERRO: PostgreSQL em ${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT} aceitou conexões SSL/TLS, mas a autenticação via NGO_DATABASE_URL ou DONATION_DATABASE_URL falhou." >&2
+
+          if ! kubectl -n solidarytech exec "${PROBE_POD}" -- sh -ceu \
+            'PGSSLMODE=require pg_isready -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -t 3' >/dev/null 2>&1; then
+            echo "ERRO: Porta TCP/${AWS_POSTGRES_PORT} acessível em ${PG_PRIVATE_IP}, mas handshake SSL/TLS PostgreSQL (pg_isready, timeout 3s) falhou." >&2
             exit 1
           fi
+
+          if ! kubectl -n solidarytech exec "${PROBE_POD}" -- sh -ceu \
+            '[ "$(psql "$NGO_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ] && [ "$(psql "$DONATION_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "SELECT 1")" = "1" ]' \
+            >/dev/null 2>&1; then
+            echo "ERRO: PostgreSQL em ${PG_PRIVATE_IP}:${AWS_POSTGRES_PORT} aceitou SSL/TLS, mas a autenticação SCRAM-SHA-256 via NGO_DATABASE_URL ou DONATION_DATABASE_URL falhou." >&2
+            exit 1
+          fi
+
           echo "Conectividade TCP/${AWS_POSTGRES_PORT} (timeout 3s), SSL/TLS, DSNs e autenticação SCRAM-SHA-256 confirmadas contra o IP privado ${PG_PRIVATE_IP} para ngos e donations."
 
+      # =====================================================================
+      # ESTÁGIO 4: Aplicação GitOps/Kustomize e rollout controlado
+      # =====================================================================
       - name: Aplicar overlay k8s/overlays/aws-primary (sync inicial GitOps/Kustomize)
         id: apply-overlay
         run: |
@@ -1112,8 +1086,16 @@ jobs:
               kubectl -n solidarytech get events --sort-by=.lastTimestamp | tail -n 15 || true
               exit 1
             fi
+            if ! kubectl -n solidarytech get deployment "${deploy}" -o json \
+              | jq -e '(.status.readyReplicas // 0) >= (.spec.replicas // 1)' >/dev/null; then
+              echo "ERRO: deployment/${deploy} não possui todas as réplicas Ready após o rollout." >&2
+              exit 1
+            fi
           done
 
+      # =====================================================================
+      # ESTÁGIO 5: Sumário e limpeza garantida no runner
+      # =====================================================================
       - name: Gerar sumário do bootstrap EKS
         id: summary
         if: always()
@@ -1121,7 +1103,8 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           MASKED_ACCOUNT: ${{ steps.discover.outputs.masked_account }}
           DISCOVERED_CLUSTER: ${{ steps.discover.outputs.cluster_name }}
-          DISCOVERED_PG_HOST: ${{ steps.discover.outputs.postgres_replica_host }}
+          DISCOVERED_PG_HOST: ${{ steps.ensure-postgres-replica.outputs.postgres_replica_host || steps.discover.outputs.postgres_replica_host }}
+          DYNAMODB_ACTION: ${{ steps.validate-dynamodb.outputs.table_action }}
           NODE_COUNT: ${{ steps.eks-nodes-ready.outputs.node_count }}
           DELETED_GHOSTS: ${{ steps.eks-nodes-ready.outputs.deleted_ghosts }}
           GHCR_SOURCE: ${{ steps.sync-secrets.outputs.ghcr_token_source }}
@@ -1144,6 +1127,7 @@ jobs:
             printf '| Job AWS EKS / Bootstrap | `%s` (conta `%s`) |\n' "${JOB_STATUS}" "${MASKED_ACCOUNT:-n/a}"
             printf '| Cluster EKS | `%s` (`%s` nó(s) Ready; fantasmas removidos: `%s`) |\n' "${DISCOVERED_CLUSTER:-n/a}" "${NODE_COUNT:-0}" "${DELETED_GHOSTS:-0}"
             printf '| Réplica PostgreSQL 15 | `%s` (origem senha: `%s`) |\n' "${DISCOVERED_PG_HOST:-n/a}" "${DB_PW_SOURCE:-n/a}"
+            printf '| Tabela DynamoDB | `%s` |\n' "${DYNAMODB_ACTION:-n/a}"
             printf '| Endpoint Traefik Classic LB | `%s` |\n' "${LB_ENDPOINT:-aguardando Classic Load Balancer}"
             printf '| GHCR / Datadog | `%s` / %s |\n' "${GHCR_SOURCE:-n/a}" "${DD_STATUS:-n/a}"
             echo
@@ -1152,10 +1136,15 @@ jobs:
       - name: Limpar credenciais temporárias do runner
         if: always()
         run: |
-          rm -f -- \
+          rm -rf -- \
             "${RUNNER_TEMP}/aws-credentials" \
             "${RUNNER_TEMP}/aws-primary-ghcr-resolution.json" \
             "${RUNNER_TEMP}/solidarytech-pg-pass.tmp" \
+            "${RUNNER_TEMP}"/solidarytech-scram.* \
+            "${RUNNER_TEMP}"/eks-oci-vault.* \
+            "${RUNNER_TEMP}"/eks-aws-creds.* \
+            "${RUNNER_TEMP}"/pg-db-secret-eks.* \
+            "${RUNNER_TEMP}"/eks-dynamodb-* \
             "${HOME}/.kube/config"
           if [[ -n "${POSTGRES_PASSWORD_FILE:-}" ]]; then
             rm -f -- "${POSTGRES_PASSWORD_FILE}"
