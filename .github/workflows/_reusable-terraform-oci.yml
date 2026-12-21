@@ -332,6 +332,27 @@ jobs:
             fi
           fi
 
+      - name: Reconciliar recursos OCI existentes no state
+        id: reconcile-state
+        if: inputs.action == 'plan' || inputs.action == 'apply'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          RECONCILE_SCRIPT: ${{ github.workspace }}/.github/scripts/reconcile-oci-state.py
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          set +x
+          RECONCILE_ARGS=(
+            "--target" "${TARGET_ENV}"
+            "--working-dir" "."
+            "--region" "${OCI_CLI_REGION}"
+            "--auth" "api_key"
+          )
+          if [[ "${TF_ACTION}" == "plan" || "${EVENT_NAME}" == "pull_request" ]]; then
+            RECONCILE_ARGS+=("--dry-run")
+          fi
+          python3 "${RECONCILE_SCRIPT}" "${RECONCILE_ARGS[@]}"
+
       - name: Terraform Validate e Plan
         id: plan
         if: inputs.action == 'plan' || inputs.action == 'apply'
