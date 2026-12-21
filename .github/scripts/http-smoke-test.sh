@@ -117,39 +117,63 @@ http_request() {
   local method="$1"
   local url="$2"
   local payload="${3:-}"
-  local response_file status curl_status status_number
+  local response_file status curl_status status_number delay
+  local attempt=1
   local -a curl_args
 
-  response_file=$(mktemp "${TEMP_DIR}/http-response.XXXXXX")
-  curl_args=(
-    --silent
-    --show-error
-    --connect-timeout 5
-    --max-time 15
-    --output "${response_file}"
-    --write-out '%{http_code}'
-  )
-  if [[ "${method}" == "POST" ]]; then
-    curl_args+=(--header 'Content-Type: application/json' --data "${payload}")
-  fi
-  if status=$(curl "${curl_args[@]}" --request "${method}" "${url}"); then
-    curl_status=0
-  else
-    curl_status=$?
-  fi
-  status="${status:-000}"
-  if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
-    status="000"
-  fi
-  status_number=$((10#${status}))
-  if (( curl_status != 0 || status_number < 200 || status_number >= 300 )); then
-    echo "HTTP ${method} ${url} -> ${status}" >&2
+  while (( attempt <= RETRY_ATTEMPTS )); do
+    response_file=$(mktemp "${TEMP_DIR}/http-response.XXXXXX")
+    curl_args=(
+      --silent
+      --show-error
+      --connect-timeout 5
+      --max-time 20
+      --output "${response_file}"
+      --write-out '%{http_code}'
+    )
+    if [[ "${method}" == "POST" ]]; then
+      curl_args+=(--header 'Content-Type: application/json' --data "${payload}")
+    fi
+    if status=$(curl "${curl_args[@]}" --request "${method}" "${url}"); then
+      curl_status=0
+    else
+      curl_status=$?
+    fi
+    status="${status:-000}"
+    if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
+      status="000"
+    fi
+    status_number=$((10#${status}))
+
+    if (( curl_status == 0 && status_number >= 200 && status_number < 300 )); then
+      cat "${response_file}"
+      rm -f -- "${response_file}"
+      return 0
+    fi
+
+    # Retry apenas em falhas transitorias de rede/timeout (curl != 0, HTTP 000) ou 502/503/504
+    local retryable=0
+    if (( curl_status != 0 )) || [[ "${status}" == "000" || "${status}" == "502" || "${status}" == "503" || "${status}" == "504" ]]; then
+      retryable=1
+    fi
+
+    if (( retryable == 1 && attempt < RETRY_ATTEMPTS )); then
+      delay=$(( RETRY_DELAY_SECONDS * attempt ))
+      if (( delay > 30 )); then
+        delay=30
+      fi
+      echo "Tentativa ${attempt}/${RETRY_ATTEMPTS} falhou em ${method} ${url} (curl=${curl_status}, HTTP=${status}); aguardando ${delay}s..." >&2
+      rm -f -- "${response_file}"
+      sleep "${delay}"
+      attempt=$(( attempt + 1 ))
+      continue
+    fi
+
+    echo "HTTP ${method} ${url} -> ${status} (curl=${curl_status})" >&2
     cat "${response_file}" >&2
     rm -f -- "${response_file}"
     return 1
-  fi
-  cat "${response_file}"
-  rm -f -- "${response_file}"
+  done
 }
 
 case "${MODE}" in

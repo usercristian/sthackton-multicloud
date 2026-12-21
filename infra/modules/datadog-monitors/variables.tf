@@ -92,6 +92,54 @@ variable "host_down_notify_no_data" {
   default     = true
 }
 
+variable "github_repository" {
+  description = "Repositório GitHub no formato owner/repo para o webhook de self-healing"
+  type        = string
+  default     = ""
+}
+
+variable "github_dispatch_ref" {
+  description = "Branch ou tag alvo no workflow_dispatch de sre-self-healing.yml"
+  type        = string
+  default     = "master"
+}
+
+variable "github_dispatch_token" {
+  description = "Fine-grained PAT (Actions: Read and write) usado pelo webhook Datadog para acionar sre-self-healing.yml"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "self_healing_webhook_name" {
+  description = "Nome do recurso datadog_webhook (handle resultante: @webhook-<nome>)"
+  type        = string
+  default     = "solidarytech-self-healing"
+}
+
+variable "default_remediation_deployment" {
+  description = "Deployment padrão enviado no payload do webhook de self-healing"
+  type        = string
+  default     = "donation-service"
+
+  validation {
+    condition     = contains(["ngo-service", "donation-service", "volunteer-service"], var.default_remediation_deployment)
+    error_message = "default_remediation_deployment deve ser ngo-service, donation-service ou volunteer-service."
+  }
+}
+
+variable "synthetics_base_url" {
+  description = "URL base HTTP pública do Ingress Traefik para testes sintéticos de disponibilidade (vazio desabilita)"
+  type        = string
+  default     = ""
+}
+
+variable "synthetics_locations" {
+  description = "Localidades Datadog usadas nos testes sintéticos HTTP"
+  type        = list(string)
+  default     = ["aws:us-east-1"]
+}
+
 variable "tags" {
   description = "Mapa de tags FinOps obrigatórias (Project, Environment, CostCenter)"
   type        = map(string)

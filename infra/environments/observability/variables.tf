@@ -62,3 +62,40 @@ variable "host_down_notify_no_data" {
   type        = bool
   default     = true
 }
+
+variable "github_repository" {
+  description = "Repositório GitHub (owner/repo) para disparo do workflow sre-self-healing.yml via webhook"
+  type        = string
+  default     = ""
+}
+
+variable "github_dispatch_ref" {
+  description = "Branch ou tag alvo no workflow_dispatch de sre-self-healing.yml"
+  type        = string
+  default     = "master"
+}
+
+variable "github_dispatch_token" {
+  description = "Fine-grained PAT (Actions: Read and write) salvo em secrets.SRE_DISPATCH_TOKEN"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "default_remediation_deployment" {
+  description = "Deployment padrão enviado no payload JSON do webhook de self-healing"
+  type        = string
+  default     = "donation-service"
+}
+
+variable "synthetics_base_url" {
+  description = "URL base HTTP pública do Ingress Traefik para testes sintéticos Datadog (opcional)"
+  type        = string
+  default     = ""
+}
+
+variable "synthetics_locations" {
+  description = "Localidades Datadog usadas nos testes sintéticos HTTP"
+  type        = list(string)
+  default     = ["aws:us-east-1"]
+}

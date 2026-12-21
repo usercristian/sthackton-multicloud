@@ -198,6 +198,9 @@ jobs:
         env:
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
           DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          TF_VAR_github_repository: ${{ github.repository }}
+          TF_VAR_github_dispatch_token: ${{ secrets.SRE_DISPATCH_TOKEN }}
+          TF_VAR_synthetics_base_url: ${{ vars.SOLIDARYTECH_SYNTHETICS_BASE_URL || '' }}
         run: |
           set -euo pipefail
           set +x
@@ -209,6 +212,9 @@ jobs:
         env:
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
           DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          TF_VAR_github_repository: ${{ github.repository }}
+          TF_VAR_github_dispatch_token: ${{ secrets.SRE_DISPATCH_TOKEN }}
+          TF_VAR_synthetics_base_url: ${{ vars.SOLIDARYTECH_SYNTHETICS_BASE_URL || '' }}
         run: |
           set -euo pipefail
           set +x

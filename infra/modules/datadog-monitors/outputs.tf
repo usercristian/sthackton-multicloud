@@ -13,6 +13,16 @@ output "host_connectivity_monitor_id" {
   value       = datadog_monitor.host_connectivity.id
 }
 
+output "self_healing_webhook_name" {
+  description = "Nome do webhook Datadog de self-healing (null quando desabilitado)"
+  value       = length(datadog_webhook.self_healing) > 0 ? datadog_webhook.self_healing[0].name : null
+}
+
+output "synthetics_test_ids" {
+  description = "Mapa de IDs dos testes sintéticos HTTP por serviço"
+  value       = { for svc, test in datadog_synthetics_test.service_health : svc => test.id }
+}
+
 output "monitor_names" {
   description = "Mapa com os nomes dos monitores Datadog versionados"
   value = {

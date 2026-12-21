@@ -4,6 +4,19 @@ locals {
   apm_scope          = "${local.services_scope},${local.environments_scope}"
   host_check_scope   = join(",", [for env_name in var.monitored_environments : "\"env:${env_name}\""])
 
+  webhook_enabled             = trimspace(var.github_repository) != "" && trimspace(var.github_dispatch_token) != ""
+  self_healing_webhook_handle = local.webhook_enabled ? "@webhook-${var.self_healing_webhook_name}" : ""
+
+  service_health_paths = {
+    "ngo-service"       = "/ngos/health"
+    "donation-service"  = "/donations/health"
+    "volunteer-service" = "/volunteers/health"
+  }
+
+  synthetics_targets = trimspace(var.synthetics_base_url) != "" ? {
+    for svc in var.monitored_services : svc => "${trimsuffix(trimspace(var.synthetics_base_url), "/")}${lookup(local.service_health_paths, svc, "/health")}"
+  } : {}
+
   base_datadog_tags = sort(distinct(concat(
     [for key, value in var.tags : "${lower(key)}:${lower(value)}"],
     [
@@ -11,6 +24,31 @@ locals {
       "component:observability",
     ]
   )))
+}
+
+resource "datadog_webhook" "self_healing" {
+  count = local.webhook_enabled ? 1 : 0
+
+  name      = var.self_healing_webhook_name
+  url       = "https://api.github.com/repos/${var.github_repository}/actions/workflows/sre-self-healing.yml/dispatches"
+  encode_as = "json"
+
+  custom_headers = jsonencode({
+    Authorization          = "Bearer ${var.github_dispatch_token}"
+    Accept                 = "application/vnd.github+json"
+    "X-GitHub-Api-Version" = "2022-11-28"
+  })
+
+  payload = jsonencode({
+    ref = var.github_dispatch_ref
+    inputs = {
+      target_cluster = "oci-oke"
+      namespace      = "solidarytech"
+      deployment     = var.default_remediation_deployment
+      reason         = "$EVENT_TITLE"
+      source         = "datadog-webhook"
+    }
+  })
 }
 
 resource "datadog_monitor" "http_5xx_error_rate" {
@@ -32,10 +70,12 @@ resource "datadog_monitor" "http_5xx_error_rate" {
     {{#is_alert}}
     Incidente crítico: taxa de erros HTTP 5xx acima de ${var.error_rate_critical_threshold}% em {{service.name}} ({{env.name}}).
     ${var.jira_notification_handle}
+    ${local.self_healing_webhook_handle}
     {{/is_alert}}
 
     {{#is_recovery}}
     Recuperação: taxa de erros HTTP 5xx normalizada em {{service.name}} ({{env.name}}).
+    ${var.jira_notification_handle}
     {{/is_recovery}}
   EOT
 
@@ -51,6 +91,8 @@ resource "datadog_monitor" "http_5xx_error_rate" {
   priority            = 1
 
   tags = concat(local.base_datadog_tags, ["sli:availability", "signal:http_5xx"])
+
+  depends_on = [datadog_webhook.self_healing]
 }
 
 resource "datadog_monitor" "http_latency_p95" {
@@ -76,6 +118,7 @@ resource "datadog_monitor" "http_latency_p95" {
 
     {{#is_recovery}}
     Recuperação: latência p95 normalizada em {{service.name}} ({{env.name}}).
+    ${var.jira_notification_handle}
     {{/is_recovery}}
   EOT
 
@@ -110,8 +153,14 @@ resource "datadog_monitor" "host_connectivity" {
     ${var.jira_notification_handle}
     {{/is_alert}}
 
+    {{#is_no_data}}
+    Sem dados: nenhum sinal recebido do agente/collector em {{host.name}} dentro da janela configurada.
+    ${var.jira_notification_handle}
+    {{/is_no_data}}
+
     {{#is_recovery}}
     Recuperação: conectividade restabelecida em {{host.name}}.
+    ${var.jira_notification_handle}
     {{/is_recovery}}
   EOT
 
@@ -128,4 +177,55 @@ resource "datadog_monitor" "host_connectivity" {
   priority          = 1
 
   tags = concat(local.base_datadog_tags, ["sli:infrastructure", "signal:host_up"])
+}
+
+resource "datadog_synthetics_test" "service_health" {
+  for_each = local.synthetics_targets
+
+  name      = "[SolidaryTech] Disponibilidade HTTP ${each.key}"
+  type      = "api"
+  subtype   = "http"
+  status    = "live"
+  locations = var.synthetics_locations
+
+  request_definition {
+    method = "GET"
+    url    = each.value
+  }
+
+  assertion {
+    type     = "statusCode"
+    operator = "is"
+    target   = "200"
+  }
+
+  options_list {
+    tick_every           = 300
+    min_failure_duration = 0
+    min_location_failed  = 1
+
+    retry {
+      count    = 1
+      interval = 30000
+    }
+  }
+
+  message = <<-EOT
+    O teste sintético HTTP do serviço ${each.key} (${each.value}) falhou mesmo sem depender de tráfego de usuários.
+
+    {{#is_alert}}
+    Incidente crítico: serviço ${each.key} indisponível (service is down).
+    ${var.jira_notification_handle}
+    ${local.self_healing_webhook_handle}
+    {{/is_alert}}
+
+    {{#is_recovery}}
+    Recuperação: serviço ${each.key} voltou a responder HTTP 200.
+    ${var.jira_notification_handle}
+    {{/is_recovery}}
+  EOT
+
+  tags = concat(local.base_datadog_tags, ["sli:availability", "signal:synthetic_health", "service:${each.key}"])
+
+  depends_on = [datadog_webhook.self_healing]
 }

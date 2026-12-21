@@ -13,6 +13,16 @@ output "host_connectivity_monitor_id" {
   value       = module.datadog_monitors.host_connectivity_monitor_id
 }
 
+output "self_healing_webhook_name" {
+  description = "Nome do webhook Datadog de self-healing"
+  value       = module.datadog_monitors.self_healing_webhook_name
+}
+
+output "synthetics_test_ids" {
+  description = "Mapa de IDs dos testes sintéticos HTTP por serviço"
+  value       = module.datadog_monitors.synthetics_test_ids
+}
+
 output "monitor_names" {
   description = "Mapa de nomes dos monitores Datadog provisionados"
   value       = module.datadog_monitors.monitor_names

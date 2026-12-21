@@ -251,8 +251,8 @@ jobs:
     uses: ./.github/workflows/_reusable-smoke-validation.yml
     with:
       base_url: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
-      mode: ${{ inputs.operation == 'failover-eks-to-oke' && 'dr-smoke' || 'smoke-apm' }}
-      iterations: ${{ inputs.operation == 'failover-eks-to-oke' && 1 || 15 }}
+      mode: ${{ inputs.operation == 'failover-eks-to-oke' && 'dr-smoke' || (inputs.operation == 'chaos-self-healing' && 'health-only' || 'smoke-apm') }}
+      iterations: ${{ inputs.operation == 'smoke-apm' && 15 || 1 }}
       allow_volunteers_degraded: ${{ inputs.operation == 'failover-eks-to-oke' }}
 
   # =========================================================================

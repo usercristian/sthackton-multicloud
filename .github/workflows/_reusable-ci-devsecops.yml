@@ -242,6 +242,23 @@ jobs:
           cache-from: type=gha,scope=${{ inputs.service_name }}
           cache-to: type=gha,mode=max,scope=${{ inputs.service_name }}
 
+      - name: Verificar manifesto multi-arch publicado no GHCR (amd64 + arm64)
+        if: inputs.push_image
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/solidarytech-docker
+          IMAGE_NAME: ${{ steps.image_meta.outputs.image_name }}
+          IMAGE_DIGEST: ${{ steps.publish_multiarch.outputs.digest }}
+        run: |
+          set -euo pipefail
+          INSPECT_OUT=$(docker buildx imagetools inspect "${IMAGE_NAME}@${IMAGE_DIGEST}")
+          for arch in linux/amd64 linux/arm64; do
+            if ! grep -q "Platform:[[:space:]]*${arch}" <<<"${INSPECT_OUT}"; then
+              echo "ERRO: Manifesto publicado ${IMAGE_NAME}@${IMAGE_DIGEST} nao contem plataforma ${arch}." >&2
+              exit 1
+            fi
+          done
+          echo "Manifesto multi-arch confirmado (${IMAGE_NAME}@${IMAGE_DIGEST}): linux/amd64 e linux/arm64."
+
       - name: Limpar credenciais temporárias Docker
         id: credentials_cleanup
         if: always() && inputs.push_image
