@@ -572,6 +572,42 @@ jobs:
           ARGOCD_ACCESS='aguardando Ingress/Service (`kubectl -n argocd port-forward svc/argocd-server 8080:80`; Secret `argocd/argocd-secret`)'
           GRAFANA_ACCESS='aguardando sync da Application `solidarytech-observability-oci` (`kubectl -n observability port-forward svc/kube-prometheus-stack-grafana 3000:80`; Secret `observability/grafana-admin-secret`)'
 
+          normalize_endpoint() {
+            python3 - "$1" <<'PY'
+          import ipaddress
+          import re
+          import sys
+          from urllib.parse import urlsplit
+
+          value = sys.argv[1].strip()
+          if value.startswith(("http://", "https://")):
+              value = urlsplit(value).hostname or ""
+          value = value.rstrip(".")
+          if not value:
+              raise SystemExit(1)
+
+          try:
+              address = ipaddress.ip_address(value)
+          except ValueError:
+              labels = value.split(".")
+              valid = (
+                  len(value) <= 253
+                  and all(
+                      1 <= len(label) <= 63
+                      and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
+                      for label in labels
+                  )
+              )
+              if not valid:
+                  raise SystemExit(1)
+              print(value)
+          else:
+              if not address.is_global:
+                  raise SystemExit(1)
+              print(f"[{address.compressed}]" if address.version == 6 else address.compressed)
+          PY
+          }
+
           resolve_ingress_route() {
             local ns="$1"
             local ing="$2"
@@ -587,8 +623,21 @@ jobs:
           }
 
           if [[ -f "${HOME}/.kube/config" ]]; then
-            TRAEFIK_ENDPOINT=$(kubectl -n traefik get service traefik -o json 2>/dev/null \
-              | jq -r '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty' || true)
+            for attempt in {1..25}; do
+              SERVICE_JSON=$(kubectl -n traefik get service traefik \
+                --ignore-not-found -o json 2>/dev/null || true)
+              CANDIDATE_ENDPOINT=$(jq -r \
+                '.status.loadBalancer.ingress[0] // {} | (.ip // .hostname // empty)' \
+                <<<"${SERVICE_JSON}" 2>/dev/null || true)
+              if [[ -n "${CANDIDATE_ENDPOINT}" ]] && \
+                TRAEFIK_ENDPOINT=$(normalize_endpoint "${CANDIDATE_ENDPOINT}" 2>/dev/null); then
+                break
+              fi
+              TRAEFIK_ENDPOINT=""
+              if [[ "${attempt}" -lt 25 ]]; then
+                sleep 5
+              fi
+            done
 
             if ARGOCD_URL=$(resolve_ingress_route argocd argocd-server "${TRAEFIK_ENDPOINT}"); then
               ARGOCD_ACCESS="\`${ARGOCD_URL}\` (usuário \`admin\`; Secret \`argocd/argocd-secret\` / OCI Vault \`solidarytech-argocd-admin-password\`)"
@@ -605,6 +654,9 @@ jobs:
             fi
           fi
           echo "traefik_endpoint=${TRAEFIK_ENDPOINT}" >> "${GITHUB_OUTPUT}"
+          if [[ -z "${TRAEFIK_ENDPOINT}" ]]; then
+            echo "AVISO: endpoint público do Service Traefik não foi atribuído após aproximadamente 120 segundos; output vazio e apply sintético será ignorado." >&2
+          fi
           {
             echo "### Bootstrap GitOps — OCI OKE Warm Standby"
             echo

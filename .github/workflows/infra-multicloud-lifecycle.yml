@@ -86,148 +86,347 @@ jobs:
     secrets: inherit
 
   # =========================================================================
-  # OBSERVABILIDADE (Datadog Monitors via IaC — isolado do destroy-finops):
-  # - Executa somente em plan (pull_request) ou apply; nunca em destroy-finops
-  #   ou destroy-all para preservar monitores e histórico de alertas.
+  # DESCOBERTA DO ENDPOINT OCI (somente apply; nunca em pull_request).
+  # =========================================================================
+  discover-oci-traefik:
+    name: Descobrir endpoint Traefik OKE
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
+    needs: [oci-stage-2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      synthetics_base_url: ${{ steps.discover.outputs.synthetics_base_url }}
+      endpoint_status: ${{ steps.discover.outputs.endpoint_status }}
+    env:
+      OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+      OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_CLI_REGION: sa-saopaulo-1
+      OKE_CLUSTER_ID: ${{ needs['oci-stage-2'].outputs.oke_cluster_id }}
+      OCI_DISCOVERY_DIR: ${{ runner.temp }}/oci-traefik-discovery
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar OCI CLI
+        run: python -m pip install --disable-pip-version-check oci-cli
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.4
+
+      - name: Configurar OCI CLI
+        env:
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          : "${OCI_CLI_TENANCY:?Credencial OCI de tenancy ausente}"
+          : "${OCI_CLI_USER:?Credencial OCI de usuário ausente}"
+          : "${OCI_CLI_FINGERPRINT:?Fingerprint OCI ausente}"
+          : "${OCI_CLI_KEY_CONTENT:?Chave OCI ausente}"
+          : "${OCI_CLI_COMPARTMENT:?Compartment OCI ausente}"
+          mkdir -m 700 -p "${OCI_DISCOVERY_DIR}"
+          umask 077
+          python3 .github/scripts/k8s-secret-helper.py write-pem-key \
+            --env-var OCI_CLI_KEY_CONTENT \
+            --output "${OCI_DISCOVERY_DIR}/oci_api_key.pem"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" "${OCI_DISCOVERY_DIR}/oci_api_key.pem" \
+            > "${OCI_DISCOVERY_DIR}/config"
+          chmod 600 "${OCI_DISCOVERY_DIR}/config" "${OCI_DISCOVERY_DIR}/oci_api_key.pem"
+          echo "OCI_CONFIG_FILE=${OCI_DISCOVERY_DIR}/config" >> "${GITHUB_ENV}"
+          unset OCI_CLI_KEY_CONTENT
+
+      - name: Liberar temporariamente TCP/6443 na Security List OCI
+        id: open-access
+        env:
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
+          : "${OKE_CLUSTER_ID:?Output do cluster OKE ausente}"
+          ERROR_FILE="${OCI_DISCOVERY_DIR}/oci-access-error.txt"
+          if ! CLUSTER_STATE=$(oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+            --region "${OCI_CLI_REGION}" ce cluster get --cluster-id "${OKE_CLUSTER_ID}" \
+            --query 'data."lifecycle-state"' --raw-output 2>"${ERROR_FILE}"); then
+            echo "ERRO: Não foi possível validar o estado do cluster OKE." >&2
+            exit 1
+          fi
+          if [[ "${CLUSTER_STATE}" != "ACTIVE" ]]; then
+            echo "ERRO: O cluster OKE não está ACTIVE." >&2
+            exit 1
+          fi
+
+          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || \
+            RUNNER_IP=""
+          if [[ -z "${RUNNER_IP}" ]]; then
+            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]') || \
+              RUNNER_IP=""
+          fi
+          if ! python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+            "${RUNNER_IP}" >/dev/null 2>&1; then
+            echo "ERRO: Não foi possível obter IPv4 público válido do runner." >&2
+            exit 1
+          fi
+          RUNNER_CIDR="${RUNNER_IP}/32"
+          if ! SECURITY_LIST_ID=$(oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+            --region "${OCI_CLI_REGION}" network security-list list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" \
+            --display-name "solidarytech-sl-public-lb" \
+            --lifecycle-state AVAILABLE --all \
+            --query 'data[0].id' --raw-output 2>"${ERROR_FILE}"); then
+            echo "ERRO: Não foi possível consultar a Security List OCI." >&2
+            exit 1
+          fi
+          if [[ -z "${SECURITY_LIST_ID}" || "${SECURITY_LIST_ID}" == "null" ]]; then
+            echo "ERRO: Security List OCI necessária para acesso temporário não encontrada." >&2
+            exit 1
+          fi
+
+          RULE_DESC="gh-actions-observability-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "security_list_id=${SECURITY_LIST_ID}"
+            echo "runner_cidr=${RUNNER_CIDR}"
+            echo "rule_description=${RULE_DESC}"
+          } >> "${GITHUB_OUTPUT}"
+
+          SOURCE_FILE="${OCI_DISCOVERY_DIR}/security-list-source.json"
+          UPDATE_FILE="${OCI_DISCOVERY_DIR}/security-list-update.json"
+          OPENED=false
+          for attempt in 1 2 3; do
+            if ! SL_JSON=$(oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+              --region "${OCI_CLI_REGION}" network security-list get \
+              --security-list-id "${SECURITY_LIST_ID}" 2>"${ERROR_FILE}"); then
+              echo "ERRO: Não foi possível ler a Security List para liberar TCP/6443." >&2
+              exit 1
+            fi
+            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+            if [[ -z "${ETAG}" ]]; then
+              echo "ERRO: Resposta da Security List OCI sem ETag." >&2
+              exit 1
+            fi
+            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${SOURCE_FILE}"
+            RESULT=$(python3 "${SECURITY_LIST_HELPER}" add "${SOURCE_FILE}" \
+              "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
+            if [[ "$(jq -r '.rule_added' <<<"${RESULT}")" == "false" ]]; then
+              OPENED=true
+              break
+            fi
+            if oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+              --region "${OCI_CLI_REGION}" network security-list update \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" --if-match "${ETAG}" \
+              --force --wait-for-state AVAILABLE --max-wait-seconds 180 \
+              >/dev/null 2>"${ERROR_FILE}"; then
+              OPENED=true
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [[ "${OPENED}" != "true" ]]; then
+            echo "ERRO: Não foi possível abrir o acesso temporário TCP/6443." >&2
+            exit 1
+          fi
+
+      - name: Consultar endpoint público do Service Traefik
+        id: discover
+        run: |
+          set -euo pipefail
+          set +x
+          KUBECONFIG="${OCI_DISCOVERY_DIR}/kubeconfig"
+          ERROR_FILE="${OCI_DISCOVERY_DIR}/kubectl-error.txt"
+          if ! oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+            --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
+            --cluster-id "${OKE_CLUSTER_ID}" --file "${KUBECONFIG}" --overwrite \
+            --token-version 2.0.0 --kube-endpoint PUBLIC_ENDPOINT \
+            >/dev/null 2>"${ERROR_FILE}"; then
+            echo "ERRO: Não foi possível criar kubeconfig temporário para OKE." >&2
+            exit 1
+          fi
+          chmod 600 "${KUBECONFIG}"
+          export KUBECONFIG
+          if ! kubectl get --raw='/readyz' >/dev/null 2>"${ERROR_FILE}"; then
+            echo "ERRO: A API Kubernetes do OKE não está acessível." >&2
+            exit 1
+          fi
+
+          if ! SERVICE_JSON=$(kubectl -n traefik get service traefik \
+            --ignore-not-found -o json 2>"${ERROR_FILE}"); then
+            echo "ERRO: Falha ao consultar o Service Traefik no OKE." >&2
+            exit 1
+          fi
+          LB_HOST=""
+          if [[ -n "${SERVICE_JSON}" ]]; then
+            if ! LB_HOST=$(jq -r \
+              '.status.loadBalancer.ingress[0] // {} | (.ip // .hostname // empty)' \
+              <<<"${SERVICE_JSON}"); then
+              echo "ERRO: Resposta inválida ao consultar o Service Traefik." >&2
+              exit 1
+            fi
+          fi
+          BASE_URL=""
+          ENDPOINT_STATUS="load-balancer-pending"
+          if [[ -n "${LB_HOST}" ]]; then
+            if ! NORMALIZED_HOST=$(python3 - "${LB_HOST}" <<'PY'
+          import ipaddress
+          import re
+          import sys
+          from urllib.parse import urlsplit
+
+          value = sys.argv[1].strip()
+          if value.startswith(("http://", "https://")):
+              value = urlsplit(value).hostname or ""
+          value = value.rstrip(".")
+          if not value:
+              raise SystemExit(1)
+
+          try:
+              address = ipaddress.ip_address(value)
+          except ValueError:
+              labels = value.split(".")
+              valid = (
+                  len(value) <= 253
+                  and all(
+                      1 <= len(label) <= 63
+                      and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
+                      for label in labels
+                  )
+              )
+              if not valid:
+                  raise SystemExit(1)
+              print(value)
+          else:
+              if not address.is_global:
+                  raise SystemExit(1)
+              print(f"[{address.compressed}]" if address.version == 6 else address.compressed)
+          PY
+            ); then
+              echo "ERRO: O endpoint retornado pelo Load Balancer Traefik não é um IP público ou hostname válido." >&2
+              exit 1
+            fi
+            BASE_URL="http://${NORMALIZED_HOST}"
+            ENDPOINT_STATUS="endpoint-found"
+          fi
+          {
+            echo "synthetics_base_url=${BASE_URL}"
+            echo "endpoint_status=${ENDPOINT_STATUS}"
+          } >> "${GITHUB_OUTPUT}"
+          if [[ "${ENDPOINT_STATUS}" == "endpoint-found" ]]; then
+            echo "Endpoint Traefik válido encontrado; o valor não será impresso nos logs."
+          else
+            echo "Aviso: namespace/Service Traefik ou endereço do Load Balancer ainda indisponível; URL sintética vazia."
+          fi
+
+      - name: Revogar TCP/6443 e limpar arquivos OCI/Kubernetes
+        if: always()
+        env:
+          SECURITY_LIST_ID: ${{ steps.open-access.outputs.security_list_id }}
+          RUNNER_CIDR: ${{ steps.open-access.outputs.runner_cidr }}
+          RULE_DESCRIPTION: ${{ steps.open-access.outputs.rule_description }}
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
+          cleanup_local() {
+            rm -f -- \
+              "${OCI_DISCOVERY_DIR}/config" \
+              "${OCI_DISCOVERY_DIR}/oci_api_key.pem" \
+              "${OCI_DISCOVERY_DIR}/kubeconfig" \
+              "${OCI_DISCOVERY_DIR}/oci-access-error.txt" \
+              "${OCI_DISCOVERY_DIR}/kubectl-error.txt" \
+              "${OCI_DISCOVERY_DIR}/security-list-source.json" \
+              "${OCI_DISCOVERY_DIR}/security-list-update.json" \
+              "${OCI_DISCOVERY_DIR}/security-list-current.json" \
+              "${OCI_DISCOVERY_DIR}/security-list-revoke.json"
+            rmdir -- "${OCI_DISCOVERY_DIR}" 2>/dev/null || true
+          }
+          trap cleanup_local EXIT
+          if [[ -z "${SECURITY_LIST_ID:-}" || -z "${RUNNER_CIDR:-}" || -z "${RULE_DESCRIPTION:-}" ]]; then
+            exit 0
+          fi
+
+          CURRENT_FILE="${OCI_DISCOVERY_DIR}/security-list-current.json"
+          UPDATE_FILE="${OCI_DISCOVERY_DIR}/security-list-revoke.json"
+          ERROR_FILE="${OCI_DISCOVERY_DIR}/oci-access-error.txt"
+          REVOKED=false
+          for attempt in 1 2 3; do
+            if ! SL_JSON=$(oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+              --region "${OCI_CLI_REGION}" network security-list get \
+              --security-list-id "${SECURITY_LIST_ID}" 2>"${ERROR_FILE}"); then
+              echo "ERRO: Não foi possível ler a Security List para revogar TCP/6443." >&2
+              exit 1
+            fi
+            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+            if [[ -z "${ETAG}" ]]; then
+              echo "ERRO: Resposta da Security List OCI sem ETag durante a revogação." >&2
+              exit 1
+            fi
+            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${CURRENT_FILE}"
+            REMOVED=$(python3 "${SECURITY_LIST_HELPER}" remove "${CURRENT_FILE}" \
+              "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESCRIPTION}")
+            if [[ "${REMOVED}" -eq 0 ]]; then
+              REVOKED=true
+              break
+            fi
+            if oci --config-file "${OCI_CONFIG_FILE}" --auth api_key \
+              --region "${OCI_CLI_REGION}" network security-list update \
+              --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" --if-match "${ETAG}" \
+              --force --wait-for-state AVAILABLE --max-wait-seconds 180 \
+              >/dev/null 2>"${ERROR_FILE}"; then
+              REVOKED=true
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [[ "${REVOKED}" != "true" ]]; then
+            echo "ERRO: Não foi possível revogar a regra temporária TCP/6443." >&2
+            exit 1
+          fi
+
+  # =========================================================================
+  # OBSERVABILIDADE (Datadog via IaC — isolada de destroy-finops/destroy-all).
   # =========================================================================
   observability-datadog:
     name: Observability Datadog
-    if: github.event_name == 'pull_request' || inputs.action == 'apply'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      AWS_REGION: us-east-1
-      AWS_DEFAULT_REGION: us-east-1
-      TF_WORKING_DIR: infra/environments/observability
-      TF_STATE_KEY: observability/terraform.tfstate
-      TF_ACTION: ${{ github.event_name == 'pull_request' && 'plan' || 'apply' }}
-    steps:
-      - name: Verificar credenciais Datadog (DD_API_KEY e DD_APP_KEY)
-        id: check-datadog-secrets
-        env:
-          DD_API_KEY: ${{ secrets.DD_API_KEY }}
-          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
-        run: |
-          set -euo pipefail
-          set +x
-          if [[ -z "${DD_API_KEY:-}" || -z "${DD_APP_KEY:-}" ]]; then
-            echo "AVISO: DD_API_KEY ou DD_APP_KEY ausentes nos GitHub Secrets; provisionamento dos monitores Datadog ignorado sem bloquear a infraestrutura AWS/OCI."
-            echo "enabled=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          echo "enabled=true" >> "${GITHUB_OUTPUT}"
-          echo "Credenciais Datadog detectadas no ambiente; prosseguindo com Terraform (${TF_ACTION})."
-
-      - name: Checkout do código
-        if: steps.check-datadog-secrets.outputs.enabled == 'true'
-        uses: actions/checkout@v4
-
-      - name: Preparar credenciais AWS para backend S3
-        if: steps.check-datadog-secrets.outputs.enabled == 'true'
-        env:
-          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
-        run: |
-          set -euo pipefail
-          set +x
-          python3 .github/scripts/prepare-aws-credentials.py
-
-      - name: Preparar bucket S3 determinístico de state remoto
-        id: state-preflight
-        if: steps.check-datadog-secrets.outputs.enabled == 'true'
-        run: |
-          set -euo pipefail
-          set +x
-          CALLER_JSON=$(aws sts get-caller-identity --output json)
-          ACCOUNT_ID=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
-          if [[ -z "${ACCOUNT_ID}" ]]; then
-            echo "ERRO: Não foi possível identificar a conta AWS via STS." >&2
-            exit 1
-          fi
-          ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
-          BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
-          unset ACCOUNT_ID CALLER_JSON
-
-          if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
-            echo "Bucket de state '${BUCKET_NAME}' não encontrado; criando privado e versionado..."
-            if [[ "${AWS_REGION}" == "us-east-1" ]]; then
-              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" >/dev/null || \
-                aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null
-            else
-              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" \
-                --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null || \
-                aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null
-            fi
-            aws s3api put-public-access-block \
-              --bucket "${BUCKET_NAME}" \
-              --public-access-block-configuration \
-                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
-            aws s3api put-bucket-versioning \
-              --bucket "${BUCKET_NAME}" \
-              --versioning-configuration Status=Enabled
-            aws s3api put-bucket-encryption \
-              --bucket "${BUCKET_NAME}" \
-              --server-side-encryption-configuration \
-                '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-            aws s3api put-bucket-tagging \
-              --bucket "${BUCKET_NAME}" \
-              --tagging 'TagSet=[{Key=Project,Value=SolidaryTech},{Key=Environment,Value=Production},{Key=CostCenter,Value=NGO-Core},{Key=ManagedBy,Value=CI-Preflight}]'
-          fi
-          echo "state_bucket=${BUCKET_NAME}" >> "${GITHUB_OUTPUT}"
-
-      - name: Setup Terraform
-        if: steps.check-datadog-secrets.outputs.enabled == 'true'
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: "1.12.0"
-
-      - name: Terraform Init e Validate (observability)
-        if: steps.check-datadog-secrets.outputs.enabled == 'true'
-        working-directory: ${{ env.TF_WORKING_DIR }}
-        run: |
-          set -euo pipefail
-          terraform init -input=false \
-            -backend-config="bucket=${{ steps.state-preflight.outputs.state_bucket }}" \
-            -backend-config="key=${TF_STATE_KEY}" \
-            -backend-config="region=${AWS_REGION}" \
-            -backend-config="encrypt=true"
-          terraform validate
-
-      - name: Terraform Plan (Datadog Monitors)
-        if: steps.check-datadog-secrets.outputs.enabled == 'true' && github.event_name == 'pull_request'
-        working-directory: ${{ env.TF_WORKING_DIR }}
-        env:
-          DD_API_KEY: ${{ secrets.DD_API_KEY }}
-          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
-          TF_VAR_github_repository: ${{ github.repository }}
-          TF_VAR_github_dispatch_token: ${{ secrets.SRE_DISPATCH_TOKEN }}
-          TF_VAR_synthetics_base_url: ${{ vars.SOLIDARYTECH_SYNTHETICS_BASE_URL || '' }}
-        run: |
-          set -euo pipefail
-          set +x
-          terraform plan -input=false
-
-      - name: Terraform Apply (Datadog Monitors)
-        if: steps.check-datadog-secrets.outputs.enabled == 'true' && github.event_name == 'workflow_dispatch' && inputs.action == 'apply'
-        working-directory: ${{ env.TF_WORKING_DIR }}
-        env:
-          DD_API_KEY: ${{ secrets.DD_API_KEY }}
-          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
-          TF_VAR_github_repository: ${{ github.repository }}
-          TF_VAR_github_dispatch_token: ${{ secrets.SRE_DISPATCH_TOKEN }}
-          TF_VAR_synthetics_base_url: ${{ vars.SOLIDARYTECH_SYNTHETICS_BASE_URL || '' }}
-        run: |
-          set -euo pipefail
-          set +x
-          terraform apply -input=false -auto-approve
-
-      - name: Limpar credenciais temporárias do runner
-        if: always()
-        run: rm -f -- "${RUNNER_TEMP}/aws-credentials"
+    needs: [oci-stage-2, discover-oci-traefik]
+    if: >-
+      ${{
+        always() &&
+        (
+          github.event_name == 'pull_request' ||
+          (
+            github.event_name == 'workflow_dispatch' &&
+            inputs.action == 'apply' &&
+            needs['oci-stage-2'].result == 'success' &&
+            needs['discover-oci-traefik'].result == 'success'
+          )
+        )
+      }}
+    uses: ./.github/workflows/_reusable-terraform-observability.yml
+    with:
+      terraform_action: ${{ github.event_name == 'pull_request' && 'plan' || 'apply' }}
+      synthetics_base_url: ${{ github.event_name == 'workflow_dispatch' && needs['discover-oci-traefik'].outputs.synthetics_base_url || '' }}
+      github_repository: ${{ github.repository }}
+    secrets:
+      DD_API_KEY: ${{ secrets.DD_API_KEY }}
+      DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+      AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+      SRE_DISPATCH_TOKEN: ${{ secrets.SRE_DISPATCH_TOKEN }}
 
   summary:
     name: Resumo Multicloud
     if: always()
-    needs: [aws-stage-1, oci-stage-1, aws-stage-2, oci-stage-2, observability-datadog]
+    needs: [aws-stage-1, oci-stage-1, aws-stage-2, oci-stage-2, discover-oci-traefik, observability-datadog]
     runs-on: ubuntu-latest
     steps:
       - name: Publicar resumo consolidado multicloud
@@ -239,7 +438,10 @@ jobs:
           OCI_1: ${{ needs['oci-stage-1'].result }}
           AWS_2: ${{ needs['aws-stage-2'].result }}
           OCI_2: ${{ needs['oci-stage-2'].result }}
+          TRAEFIK_DISCOVERY: ${{ needs['discover-oci-traefik'].outputs.endpoint_status }}
+          TRAEFIK_DISCOVERY_RESULT: ${{ needs['discover-oci-traefik'].result }}
           OBS_DD: ${{ needs['observability-datadog'].result }}
+          OBS_DD_DETAIL: ${{ needs['observability-datadog'].outputs.result }}
         run: |
           set -u
           if [[ "${ACTION}" == "apply" || "${ACTION}" == "plan" ]]; then
@@ -263,7 +465,15 @@ jobs:
             printf '| %s | `%s` |\n' "${AWS_2_LABEL}" "${AWS_2:-ignorado}"
             printf '| %s | `%s` |\n' "${OCI_1_LABEL}" "${OCI_1:-ignorado}"
             printf '| %s | `%s` |\n' "${OCI_2_LABEL}" "${OCI_2:-ignorado}"
-            printf '| Observability Datadog (%s) | `%s` |\n' "${ACTION}" "${OBS_DD:-ignorado}"
+            if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+              printf '| Descoberta Traefik para sintéticos | `%s` |\n' "não executada"
+              printf '| Observability Datadog (plan) | `%s` |\n' "${OBS_DD_DETAIL:-${OBS_DD:-ignorado}}"
+              echo
+              printf '%s\n' 'Aviso: o plan de PR não consulta OCI/Kubernetes; `synthetics_base_url` fica vazio e recursos sintéticos existentes podem aparecer como remoções no plano. Nenhuma alteração é aplicada no PR.'
+            else
+              printf '| Descoberta Traefik para sintéticos | `%s` |\n' "${TRAEFIK_DISCOVERY:-${TRAEFIK_DISCOVERY_RESULT:-ignorado}}"
+              printf '| Observability Datadog (%s) | `%s` |\n' "${ACTION}" "${OBS_DD_DETAIL:-${OBS_DD:-ignorado}}"
+            fi
             echo
             if [[ "${ACTION}" == "destroy-finops" ]]; then
               echo "### Recursos preservados no modo destroy-finops"

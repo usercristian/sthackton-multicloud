@@ -1,0 +1,222 @@
+name: Reusable Observability Terraform
+
+on:
+  workflow_call:
+    inputs:
+      terraform_action:
+        description: "Ação Terraform de observabilidade (plan ou apply)"
+        required: true
+        type: string
+      synthetics_base_url:
+        description: "URL base pública do Traefik; vazio desabilita testes sintéticos"
+        required: false
+        type: string
+        default: ""
+      github_repository:
+        description: "Repositório GitHub usado pelo webhook Datadog"
+        required: false
+        type: string
+        default: ""
+    outputs:
+      result:
+        description: "Resultado da operação Terraform de observabilidade"
+        value: ${{ jobs.terraform-observability.outputs.result }}
+    secrets:
+      DD_API_KEY:
+        required: false
+      DD_APP_KEY:
+        required: false
+      AWS_CREDENTIALS:
+        required: false
+      SRE_DISPATCH_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: observability-terraform-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  terraform-observability:
+    name: "Observability (${{ inputs.terraform_action }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      result: ${{ steps.report.outputs.result }}
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      TF_WORKING_DIR: infra/environments/observability
+      TF_STATE_KEY: observability/terraform.tfstate
+    steps:
+      - name: Validar ação Terraform
+        id: validate-action
+        env:
+          TF_ACTION: ${{ inputs.terraform_action }}
+        run: |
+          set -euo pipefail
+          case "${TF_ACTION}" in
+            plan|apply) ;;
+            *)
+              echo "ERRO: terraform_action deve ser plan ou apply." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Verificar credenciais Datadog
+        id: check-datadog-secrets
+        if: steps.validate-action.outcome == 'success'
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          if [[ -z "${DD_API_KEY:-}" || -z "${DD_APP_KEY:-}" ]]; then
+            echo "AVISO: DD_API_KEY ou DD_APP_KEY ausentes; Terraform de observabilidade ignorado."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "enabled=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout do código
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Preparar credenciais AWS para backend S3
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
+      - name: Preparar bucket S3 determinístico de state remoto
+        id: state-preflight
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          CALLER_JSON=$(aws sts get-caller-identity --output json)
+          ACCOUNT_ID=$(jq -r '.Account // empty' <<<"${CALLER_JSON}")
+          if [[ -z "${ACCOUNT_ID}" ]]; then
+            echo "ERRO: Não foi possível identificar a conta AWS via STS." >&2
+            exit 1
+          fi
+          ACCOUNT_HASH=$(printf '%s' "${ACCOUNT_ID}" | sha256sum | cut -c1-12)
+          BUCKET_NAME="solidarytech-tfstate-${ACCOUNT_HASH}"
+          unset ACCOUNT_ID CALLER_JSON
+
+          if ! aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null; then
+            echo "Bucket de state não encontrado; criando privado e versionado..."
+            if [[ "${AWS_REGION}" == "us-east-1" ]]; then
+              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" >/dev/null || \
+                aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null
+            else
+              aws s3api create-bucket --bucket "${BUCKET_NAME}" --region "${AWS_REGION}" \
+                --create-bucket-configuration "LocationConstraint=${AWS_REGION}" >/dev/null || \
+                aws s3api head-bucket --bucket "${BUCKET_NAME}" 2>/dev/null
+            fi
+            aws s3api put-public-access-block \
+              --bucket "${BUCKET_NAME}" \
+              --public-access-block-configuration \
+                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            aws s3api put-bucket-versioning \
+              --bucket "${BUCKET_NAME}" \
+              --versioning-configuration Status=Enabled
+            aws s3api put-bucket-encryption \
+              --bucket "${BUCKET_NAME}" \
+              --server-side-encryption-configuration \
+                '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+            aws s3api put-bucket-tagging \
+              --bucket "${BUCKET_NAME}" \
+              --tagging 'TagSet=[{Key=Project,Value=SolidaryTech},{Key=Environment,Value=Production},{Key=CostCenter,Value=NGO-Core},{Key=ManagedBy,Value=CI-Preflight}]'
+          fi
+          echo "state_bucket=${BUCKET_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Terraform
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Terraform Init e Validate
+        if: steps.check-datadog-secrets.outputs.enabled == 'true'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false \
+            -backend-config="bucket=${{ steps.state-preflight.outputs.state_bucket }}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true"
+          terraform validate
+
+      - name: Terraform Plan (Datadog)
+        id: terraform-plan
+        if: steps.check-datadog-secrets.outputs.enabled == 'true' && inputs.terraform_action == 'plan'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          TF_VAR_github_repository: ${{ inputs.github_repository || github.repository }}
+          TF_VAR_github_dispatch_token: ${{ secrets.SRE_DISPATCH_TOKEN }}
+          TF_VAR_synthetics_base_url: ${{ inputs.synthetics_base_url }}
+        run: |
+          set -euo pipefail
+          set +x
+          terraform plan -input=false
+
+      - name: Terraform Apply (Datadog)
+        id: terraform-apply
+        if: steps.check-datadog-secrets.outputs.enabled == 'true' && inputs.terraform_action == 'apply'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          TF_VAR_github_repository: ${{ inputs.github_repository || github.repository }}
+          TF_VAR_github_dispatch_token: ${{ secrets.SRE_DISPATCH_TOKEN }}
+          TF_VAR_synthetics_base_url: ${{ inputs.synthetics_base_url }}
+        run: |
+          set -euo pipefail
+          set +x
+          terraform apply -input=false -auto-approve
+
+      - name: Registrar resultado e limpar credenciais temporárias
+        id: report
+        if: always()
+        env:
+          CREDENTIALS_ENABLED: ${{ steps.check-datadog-secrets.outputs.enabled }}
+          PLAN_RESULT: ${{ steps.terraform-plan.outcome }}
+          APPLY_RESULT: ${{ steps.terraform-apply.outcome }}
+          TF_ACTION: ${{ inputs.terraform_action }}
+          ACTION_VALID: ${{ steps.validate-action.outcome }}
+          SYNTHETICS_ENABLED: ${{ inputs.synthetics_base_url != '' }}
+        run: |
+          set -u
+          rm -f -- "${RUNNER_TEMP}/aws-credentials"
+          if [[ "${ACTION_VALID:-}" != "success" ]]; then
+            RESULT="failed-invalid-action"
+          elif [[ "${CREDENTIALS_ENABLED:-}" != "true" ]]; then
+            RESULT="skipped-missing-datadog-credentials"
+          elif [[ "${TF_ACTION}" == "plan" && "${PLAN_RESULT:-}" == "success" ]]; then
+            RESULT="plan-completed"
+          elif [[ "${TF_ACTION}" == "apply" && "${APPLY_RESULT:-}" == "success" ]]; then
+            RESULT="apply-completed"
+          else
+            RESULT="failed"
+          fi
+          echo "result=${RESULT}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "## Terraform de Observabilidade"
+            echo
+            printf -- '- Resultado: `%s`\n' "${RESULT}"
+            if [[ "${SYNTHETICS_ENABLED}" == "true" ]]; then
+              echo '- Testes sintéticos: URL base configurada.'
+            else
+              echo '- Testes sintéticos: URL base vazia; criação desabilitada.'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"

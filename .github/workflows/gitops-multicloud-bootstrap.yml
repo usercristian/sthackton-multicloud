@@ -17,6 +17,25 @@ jobs:
     uses: ./.github/workflows/_reusable-k8s-bootstrap-oci.yml
     secrets: inherit
 
+  observability-after-bootstrap:
+    name: Datadog Synthetics OCI OKE
+    needs: [bootstrap-oke]
+    if: >-
+      ${{
+        needs['bootstrap-oke'].result == 'success' &&
+        needs['bootstrap-oke'].outputs.traefik_endpoint != ''
+      }}
+    uses: ./.github/workflows/_reusable-terraform-observability.yml
+    with:
+      terraform_action: apply
+      synthetics_base_url: ${{ format('http://{0}', needs['bootstrap-oke'].outputs.traefik_endpoint) }}
+      github_repository: ${{ github.repository }}
+    secrets:
+      DD_API_KEY: ${{ secrets.DD_API_KEY }}
+      DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+      AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+      SRE_DISPATCH_TOKEN: ${{ secrets.SRE_DISPATCH_TOKEN }}
+
   bootstrap-eks:
     name: AWS EKS
     uses: ./.github/workflows/_reusable-k8s-bootstrap-aws.yml
@@ -25,7 +44,7 @@ jobs:
   summary:
     name: Resumo GitOps
     if: always()
-    needs: [bootstrap-oke, bootstrap-eks]
+    needs: [bootstrap-oke, observability-after-bootstrap, bootstrap-eks]
     runs-on: ubuntu-latest
     steps:
       - name: Publicar resumo paralelo OKE e EKS
@@ -37,17 +56,27 @@ jobs:
           EKS_ENDPOINT: ${{ needs['bootstrap-eks'].outputs.traefik_endpoint }}
           OKE_TABLE_ACTION: ${{ needs['bootstrap-oke'].outputs.table_action }}
           OKE_FAILURE_REASON: ${{ needs['bootstrap-oke'].outputs.failure_reason }}
+          DATADOG_JOB_STATUS: ${{ needs['observability-after-bootstrap'].result }}
+          DATADOG_UPDATE_STATUS: ${{ needs['observability-after-bootstrap'].outputs.result }}
         run: |
           set -u
+          if [[ -n "${OKE_ENDPOINT}" ]]; then
+            SYNTHETICS_STATUS="${DATADOG_UPDATE_STATUS:-${DATADOG_JOB_STATUS:-sem resultado}}"
+          elif [[ "${OKE_STATUS}" == "success" ]]; then
+            SYNTHETICS_STATUS="não executado: endpoint Traefik indisponível após timeout"
+          else
+            SYNTHETICS_STATUS="não executado: bootstrap OKE não concluiu com sucesso"
+          fi
           {
             echo "## Resumo — Bootstrap GitOps Multicloud"
             echo
-            echo "| Cluster | Status | Endpoint Traefik |"
+            echo "| Cluster / etapa | Status | Endpoint Traefik |"
             echo "|---|---|---|"
             printf '| OCI OKE Warm Standby (`k8s/overlays/oci-prod`) | `%s` (DynamoDB: `%s`; causa: `%s`) | `%s` |\n' \
               "${OKE_STATUS:-ignorado}" "${OKE_TABLE_ACTION:-n/a}" "${OKE_FAILURE_REASON:-n/a}" "${OKE_ENDPOINT:-aguardando LB}"
             printf '| AWS EKS Primary (`k8s/overlays/aws-primary`) | `%s` | `%s` |\n' \
               "${EKS_STATUS:-ignorado}" "${EKS_ENDPOINT:-aguardando LB}"
+            printf '| Atualização de testes sintéticos Datadog | `%s` | — |\n' "${SYNTHETICS_STATUS}"
             echo
             echo "Ambos os bootstraps são executados em paralelo sem inputs manuais; nenhuma credencial ou senha foi exposta."
           } >> "${GITHUB_STEP_SUMMARY}"
