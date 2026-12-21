@@ -1,0 +1,345 @@
+name: SRE Self-Healing
+
+run-name: >-
+  Self-healing ${{ inputs.deployment }} (${{ inputs.target_cluster }} / ${{ inputs.source }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_cluster:
+        description: "Cluster alvo da remediacao"
+        required: true
+        default: "oci-oke"
+        type: choice
+        options:
+          - oci-oke
+          - aws-eks
+      namespace:
+        description: "Namespace Kubernetes do servico afetado"
+        required: true
+        default: "solidarytech"
+        type: string
+      deployment:
+        description: "Deployment alvo do self-healing"
+        required: true
+        default: "donation-service"
+        type: choice
+        options:
+          - ngo-service
+          - donation-service
+          - volunteer-service
+      reason:
+        description: "Motivo do acionamento (incidente ou experimento)"
+        required: false
+        default: "Automated or manual remediation"
+        type: string
+      source:
+        description: "Origem do disparo"
+        required: true
+        default: "manual"
+        type: choice
+        options:
+          - manual
+          - chaos-experiment
+          - datadog-webhook
+          - alertmanager
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sre-self-healing-${{ inputs.target_cluster }}-${{ inputs.deployment }}
+  cancel-in-progress: false
+
+jobs:
+  remediate:
+    name: "Remediar ${{ inputs.deployment }} (${{ inputs.target_cluster }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_CLI_USER: ${{ secrets.OCI_USER_OCID }}
+      OCI_CLI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      OCI_CLI_REGION: sa-saopaulo-1
+      TARGET_CLUSTER: ${{ inputs.target_cluster }}
+      TARGET_NAMESPACE: ${{ inputs.namespace }}
+      TARGET_DEPLOYMENT: ${{ inputs.deployment }}
+      TRIGGER_REASON: ${{ inputs.reason }}
+      TRIGGER_SOURCE: ${{ inputs.source }}
+      SUPPRESS_LABEL_WARNING: "True"
+    steps:
+      - name: Checkout do codigo
+        uses: actions/checkout@v4
+
+      - name: Validar parametros da remediacao (allowlist)
+        id: incident
+        run: |
+          set -euo pipefail
+          set +x
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          from pathlib import Path
+
+          allowed_clusters = {"oci-oke", "aws-eks"}
+          allowed_namespaces = {"solidarytech"}
+          allowed_deployments = {"ngo-service", "volunteer-service", "donation-service"}
+
+          cluster = os.environ["TARGET_CLUSTER"].strip()
+          namespace = os.environ["TARGET_NAMESPACE"].strip()
+          deployment = os.environ["TARGET_DEPLOYMENT"].strip()
+          source = os.environ["TRIGGER_SOURCE"].strip()
+
+          if cluster not in allowed_clusters:
+              raise SystemExit("ERRO: target_cluster fora da allowlist.")
+          if namespace not in allowed_namespaces:
+              raise SystemExit("ERRO: namespace fora da allowlist.")
+          if deployment not in allowed_deployments:
+              raise SystemExit("ERRO: deployment fora da allowlist.")
+
+          def clean(val, limit):
+              val = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val or ""))
+              return " ".join(val.split())[:limit].replace("|", r"\|").replace("`", r"\`")
+
+          reason = clean(os.environ.get("TRIGGER_REASON") or "Remediacao solicitada.", 400)
+          started_epoch = str(int(datetime.datetime.now(datetime.timezone.utc).timestamp()))
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"started_epoch={started_epoch}\n")
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write(
+                  "## Remediacao Self-Healing\n\n"
+                  "| Campo | Valor |\n|---|---|\n"
+                  f"| target_cluster | `{cluster}` |\n"
+                  f"| namespace | `{namespace}` |\n"
+                  f"| deployment | `{deployment}` |\n"
+                  f"| source | `{source}` |\n"
+                  f"| reason | {reason} |\n\n"
+              )
+          PY
+
+      - name: Validar suporte ao cluster alvo
+        if: inputs.target_cluster != 'oci-oke'
+        run: |
+          set -euo pipefail
+          echo "ERRO: Remediacao automatizada ainda implementada apenas para target_cluster=oci-oke." >&2
+          exit 1
+
+      - name: Setup Python
+        if: inputs.target_cluster == 'oci-oke'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar OCI CLI
+        if: inputs.target_cluster == 'oci-oke'
+        run: python -m pip install --disable-pip-version-check oci-cli
+
+      - name: Setup Terraform
+        if: inputs.target_cluster == 'oci-oke'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.0"
+
+      - name: Setup kubectl
+        if: inputs.target_cluster == 'oci-oke'
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.4
+
+      - name: Configurar OCI CLI
+        if: inputs.target_cluster == 'oci-oke'
+        env:
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          mkdir -m 700 -p "${HOME}/.oci"
+          umask 077
+          OCI_KEY_FILE="${RUNNER_TEMP}/self-healing-oci.pem"
+          OCI_CONFIG_FILE="${HOME}/.oci/config"
+          python3 - "${OCI_KEY_FILE}" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          raw = os.environ.get("OCI_CLI_KEY_CONTENT", "").replace("\r\n", "\n").replace("\r", "\n")
+          if "\\n" in raw and "\n" not in raw.strip():
+              raw = raw.replace("\\n", "\n")
+          raw = raw.strip()
+          if not re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", raw):
+              raise SystemExit("ERRO: Chave privada OCI invalida.")
+          fd = os.open(Path(sys.argv[1]), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+              os.fchmod(handle.fileno(), 0o600)
+              handle.write(raw + "\n")
+          PY
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "${OCI_CLI_USER}" "${OCI_CLI_FINGERPRINT}" "${OCI_CLI_TENANCY}" \
+            "${OCI_CLI_REGION}" "${OCI_KEY_FILE}" > "${OCI_CONFIG_FILE}"
+          chmod 600 "${OCI_KEY_FILE}" "${OCI_CONFIG_FILE}"
+          {
+            echo "OCI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_CONFIG_FILE=${OCI_CONFIG_FILE}"
+            echo "OCI_CLI_KEY_FILE=${OCI_KEY_FILE}"
+            echo "TF_VAR_private_key_path=${OCI_KEY_FILE}"
+          } >> "${GITHUB_ENV}"
+          unset OCI_CLI_KEY_CONTENT
+
+      - name: Obter OKE cluster ID (oci-k8s) e liberar TCP/6443
+        id: access
+        if: inputs.target_cluster == 'oci-oke'
+        working-directory: infra/environments/oci-k8s
+        env:
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
+          TENANCY_NAMESPACE=$(oci --auth api_key --region "${OCI_CLI_REGION}" os ns get --query 'data' --raw-output)
+          terraform init -input=false \
+            -backend-config="namespace=${TENANCY_NAMESPACE}" \
+            -backend-config="bucket=solidarytech-tfstate-prod" \
+            -backend-config="key=oci-k8s/terraform.tfstate" \
+            -backend-config="region=${OCI_CLI_REGION}" >/dev/null
+          OKE_CLUSTER_ID=$(terraform output -raw oke_cluster_id)
+
+          RUNNER_IP=$(curl -fsSL --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]') || \
+            RUNNER_IP=$(curl -fsSL --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]')
+          RUNNER_CIDR="${RUNNER_IP}/32"
+          SECURITY_LIST_ID=$(oci network security-list list \
+            --compartment-id "${OCI_CLI_COMPARTMENT}" \
+            --display-name "solidarytech-sl-public-lb" \
+            --lifecycle-state AVAILABLE --all --query 'data[0].id' --raw-output)
+          RULE_DESC="gh-actions-self-healing-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          {
+            echo "oke_cluster_id=${OKE_CLUSTER_ID}"
+            echo "security_list_id=${SECURITY_LIST_ID}"
+            echo "runner_cidr=${RUNNER_CIDR}"
+            echo "rule_description=${RULE_DESC}"
+          } >> "${GITHUB_OUTPUT}"
+
+          SOURCE_FILE="${RUNNER_TEMP}/sh-sl-source.json"
+          UPDATE_FILE="${RUNNER_TEMP}/sh-sl-update.json"
+          for attempt in 1 2 3; do
+            SL_JSON=$(oci network security-list get --security-list-id "${SECURITY_LIST_ID}")
+            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${SOURCE_FILE}"
+            RES=$(python3 "${SECURITY_LIST_HELPER}" add "${SOURCE_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESC}")
+            if [[ "$(jq -r '.rule_added' <<<"${RES}")" == "false" ]]; then
+              break
+            fi
+            if oci network security-list update --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" --if-match "${ETAG}" \
+              --force --wait-for-state AVAILABLE --max-wait-seconds 180 >/dev/null; then
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+
+      - name: Executar remediacao idempotente e rollout status
+        id: recover
+        if: inputs.target_cluster == 'oci-oke'
+        env:
+          OKE_CLUSTER_ID: ${{ steps.access.outputs.oke_cluster_id }}
+        run: |
+          set -euo pipefail
+          set +x
+          export KUBECONFIG="${RUNNER_TEMP}/self-healing-kubeconfig"
+          echo "KUBECONFIG=${KUBECONFIG}" >> "${GITHUB_ENV}"
+          oci --auth api_key --region "${OCI_CLI_REGION}" ce cluster create-kubeconfig \
+            --cluster-id "${OKE_CLUSTER_ID}" --file "${KUBECONFIG}" --overwrite \
+            --token-version 2.0.0 --kube-endpoint PUBLIC_ENDPOINT >/dev/null
+          chmod 600 "${KUBECONFIG}"
+
+          DEPLOYMENT_JSON=$(kubectl -n "${TARGET_NAMESPACE}" get "deployment/${TARGET_DEPLOYMENT}" -o json)
+          DESIRED=$(jq -r '.spec.replicas // 0' <<<"${DEPLOYMENT_JSON}")
+          ZERO_RECOVERY="false"
+
+          if (( DESIRED < 1 )); then
+            ANNOTATED=$(jq -r '.metadata.annotations["solidarytech.org/chaos-restore-replicas"] // empty' <<<"${DEPLOYMENT_JSON}")
+            if [[ "${ANNOTATED}" =~ ^(10|[1-9])$ ]]; then
+              DESIRED="${ANNOTATED}"
+            else
+              DESIRED="1"
+            fi
+            ZERO_RECOVERY="true"
+            kubectl -n "${TARGET_NAMESPACE}" scale "deployment/${TARGET_DEPLOYMENT}" --replicas="${DESIRED}"
+          fi
+
+          kubectl -n "${TARGET_NAMESPACE}" rollout restart "deployment/${TARGET_DEPLOYMENT}"
+          kubectl -n "${TARGET_NAMESPACE}" rollout status "deployment/${TARGET_DEPLOYMENT}" --timeout=300s
+
+          if [[ "${ZERO_RECOVERY}" == "true" ]]; then
+            kubectl -n "${TARGET_NAMESPACE}" annotate "deployment/${TARGET_DEPLOYMENT}" "solidarytech.org/chaos-restore-replicas-" || true
+          fi
+
+          LB_HOST=$(kubectl -n traefik get service traefik -o json \
+            | jq -r '[.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)][0] // empty')
+          if [[ -z "${LB_HOST}" ]]; then
+            echo "ERRO: Endereco externo do LoadBalancer Traefik indisponivel." >&2
+            exit 1
+          fi
+          {
+            echo "base_url=http://${LB_HOST}"
+            echo "desired_replicas=${DESIRED}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Validar recuperacao HTTP via script modular
+        if: inputs.target_cluster == 'oci-oke'
+        env:
+          BASE_URL: ${{ steps.recover.outputs.base_url }}
+          MODE: health-only
+          TARGET_SERVICE: ${{ inputs.deployment }}
+          RETRY_ATTEMPTS: "12"
+          RETRY_DELAY_SECONDS: "5"
+          STARTED_EPOCH: ${{ steps.incident.outputs.started_epoch }}
+          DESIRED_REPLICAS: ${{ steps.recover.outputs.desired_replicas }}
+        run: |
+          set -euo pipefail
+          set +x
+          chmod +x .github/scripts/http-smoke-test.sh
+          .github/scripts/http-smoke-test.sh
+          MTTR=$(( $(date -u +%s) - STARTED_EPOCH ))
+          {
+            echo "### Recuperacao Self-Healing Validada"
+            echo
+            printf -- '- Deployment: `%s/%s` (`%s` replica(s))\n' "${TARGET_NAMESPACE}" "${TARGET_DEPLOYMENT}" "${DESIRED_REPLICAS}"
+            printf -- '- Tempo total (MTTR): `%ss`\n' "${MTTR}"
+            echo
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Revogar TCP/6443 e limpar credenciais
+        if: always() && inputs.target_cluster == 'oci-oke'
+        env:
+          SECURITY_LIST_ID: ${{ steps.access.outputs.security_list_id }}
+          RUNNER_CIDR: ${{ steps.access.outputs.runner_cidr }}
+          RULE_DESCRIPTION: ${{ steps.access.outputs.rule_description }}
+          SECURITY_LIST_HELPER: ${{ github.workspace }}/infra/scripts/oci-self-healing-security-list.py
+        run: |
+          set -euo pipefail
+          set +x
+          trap 'rm -f -- "${HOME}/.oci/config" "${RUNNER_TEMP}/self-healing-oci.pem" "${RUNNER_TEMP}/self-healing-kubeconfig" "${RUNNER_TEMP}/sh-sl-"*.json' EXIT
+          if [[ -z "${SECURITY_LIST_ID:-}" || -z "${RUNNER_CIDR:-}" || -z "${RULE_DESCRIPTION:-}" ]]; then
+            exit 0
+          fi
+          CURRENT_FILE="${RUNNER_TEMP}/sh-sl-current.json"
+          UPDATE_FILE="${RUNNER_TEMP}/sh-sl-update.json"
+          for attempt in 1 2 3; do
+            SL_JSON=$(oci network security-list get --security-list-id "${SECURITY_LIST_ID}")
+            ETAG=$(jq -r '.etag // empty' <<<"${SL_JSON}")
+            jq -c '.data["ingress-security-rules"]' <<<"${SL_JSON}" > "${CURRENT_FILE}"
+            REMOVED=$(python3 "${SECURITY_LIST_HELPER}" remove "${CURRENT_FILE}" "${UPDATE_FILE}" "${RUNNER_CIDR}" "${RULE_DESCRIPTION}")
+            if [[ "${REMOVED}" -eq 0 ]]; then
+              break
+            fi
+            if oci network security-list update --security-list-id "${SECURITY_LIST_ID}" \
+              --ingress-security-rules "file://${UPDATE_FILE}" --if-match "${ETAG}" \
+              --force --wait-for-state AVAILABLE --max-wait-seconds 180 >/dev/null; then
+              break
+            fi
+            sleep $((attempt * 5))
+          done

@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       mode:
-        description: "Modo de validação (smoke-apm ou dr-smoke)"
+        description: "Modo de validação (smoke-apm, dr-smoke ou health-only)"
         required: true
         type: string
       iterations:
@@ -21,6 +21,16 @@ on:
         required: false
         type: boolean
         default: false
+      retry_attempts:
+        description: "Quantidade máxima de tentativas com backoff para verificações GET"
+        required: false
+        type: number
+        default: 6
+      retry_delay_seconds:
+        description: "Atraso base em segundos entre tentativas com backoff"
+        required: false
+        type: number
+        default: 5
     outputs:
       ngo_id:
         description: "Último ngo_id criado no modo smoke-apm"
@@ -38,152 +48,20 @@ jobs:
       ngo_id: ${{ steps.validate.outputs.ngo_id }}
       result: ${{ steps.validate.outputs.result }}
     steps:
-      - name: Executar validação HTTP nas rotas dos microsserviços
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Executar validação HTTP via script modular
         id: validate
         env:
           BASE_URL: ${{ inputs.base_url }}
           MODE: ${{ inputs.mode }}
           ITERATIONS: ${{ inputs.iterations }}
           ALLOW_VOLUNTEERS_DEGRADED: ${{ inputs.allow_volunteers_degraded }}
+          RETRY_ATTEMPTS: ${{ inputs.retry_attempts }}
+          RETRY_DELAY_SECONDS: ${{ inputs.retry_delay_seconds }}
         run: |
           set -euo pipefail
           set +x
-
-          if [[ -z "${BASE_URL}" ]]; then
-            echo "ERRO: base_url não informado para validação HTTP." >&2
-            exit 1
-          fi
-
-          if [[ "${MODE}" == "dr-smoke" ]]; then
-            check_code() {
-              curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "${BASE_URL}$1" || printf '000'
-            }
-
-            NGO_HEALTH=$(check_code "/ngos/health")
-            NGO_LIST=$(check_code "/ngos")
-            DONATION_HEALTH=$(check_code "/donations/health")
-            DONATION_LIST=$(check_code "/donations")
-            VOLUNTEER_HEALTH=$(check_code "/volunteers/health")
-            VOLUNTEER_LIST=$(check_code "/volunteers/1")
-
-            {
-              echo "### Smoke Tests Pós-Failover"
-              echo
-              echo "| Rota | HTTP Status |"
-              echo "|---|---|"
-              printf '| `GET /ngos/health` | `%s` |\n' "${NGO_HEALTH}"
-              printf '| `GET /ngos` | `%s` |\n' "${NGO_LIST}"
-              printf '| `GET /donations/health` | `%s` |\n' "${DONATION_HEALTH}"
-              printf '| `GET /donations` | `%s` |\n' "${DONATION_LIST}"
-              printf '| `GET /volunteers/health` | `%s` |\n' "${VOLUNTEER_HEALTH}"
-              printf '| `GET /volunteers/1` | `%s` |\n' "${VOLUNTEER_LIST}"
-              echo
-            } >> "${GITHUB_STEP_SUMMARY}"
-
-            if [[ "${NGO_HEALTH}" != "200" || "${NGO_LIST}" != "200" || \
-                  "${DONATION_HEALTH}" != "200" || "${DONATION_LIST}" != "200" || \
-                  "${VOLUNTEER_HEALTH}" != "200" ]]; then
-              echo "result=failed" >> "${GITHUB_OUTPUT}"
-              echo "ERRO: Falha nos smoke tests obrigatórios em /ngos, /donations ou /volunteers/health." >&2
-              exit 1
-            fi
-
-            if [[ "${VOLUNTEER_LIST}" != "200" && "${ALLOW_VOLUNTEERS_DEGRADED}" != "true" ]]; then
-              echo "result=failed" >> "${GITHUB_OUTPUT}"
-              echo "ERRO: GET /volunteers/1 retornou HTTP ${VOLUNTEER_LIST}." >&2
-              exit 1
-            fi
-
-            echo "ngo_id=1" >> "${GITHUB_OUTPUT}"
-            echo "result=passed" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          if [[ ! "${ITERATIONS}" =~ ^[0-9]+$ ]] || (( ITERATIONS < 1 || ITERATIONS > 50 )); then
-            echo "ERRO: iterations deve ser um inteiro entre 1 e 50." >&2
-            exit 1
-          fi
-
-          http_request() {
-            local method="$1"
-            local url="$2"
-            local payload="${3:-}"
-            local response_file status curl_status status_number
-            local -a curl_args
-
-            response_file=$(mktemp "${RUNNER_TEMP}/http-response.XXXXXX")
-            curl_args=(
-              --silent
-              --show-error
-              --connect-timeout 5
-              --max-time 15
-              --output "${response_file}"
-              --write-out '%{http_code}'
-            )
-            if [[ "${method}" == "POST" ]]; then
-              curl_args+=(--header 'Content-Type: application/json' --data "${payload}")
-            fi
-            if status=$(curl "${curl_args[@]}" --request "${method}" "${url}"); then
-              curl_status=0
-            else
-              curl_status=$?
-            fi
-            status="${status:-000}"
-            if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
-              status="000"
-            fi
-            status_number=$((10#${status}))
-            if (( curl_status != 0 || status_number < 200 || status_number >= 300 )); then
-              echo "HTTP ${method} ${url} -> ${status}" >&2
-              cat "${response_file}" >&2
-              rm -f -- "${response_file}"
-              return 1
-            fi
-            cat "${response_file}"
-            rm -f -- "${response_file}"
-          }
-
-          CALLS=0
-          LAST_NGO_ID=""
-          for iteration in $(seq 1 "${ITERATIONS}"); do
-            TEST_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${iteration}"
-            NGO_PAYLOAD=$(jq -nc \
-              --arg name "APM smoke NGO ${TEST_ID}" \
-              --arg email "apm-ngo-${TEST_ID}@example.test" \
-              '{name: $name, email: $email, cause: "APM smoke", city: "CI"}')
-            NGO_RESPONSE=$(http_request POST "${BASE_URL}/ngos" "${NGO_PAYLOAD}")
-            NGO_ID=$(jq -er '.id | select(type == "number")' <<<"${NGO_RESPONSE}")
-            http_request GET "${BASE_URL}/ngos" | jq -e 'type == "array"' >/dev/null
-
-            VOLUNTEER_PAYLOAD=$(jq -nc \
-              --arg name "APM smoke volunteer ${TEST_ID}" \
-              --arg email "apm-volunteer-${TEST_ID}@example.test" \
-              --argjson ngo_id "${NGO_ID}" \
-              '{name: $name, email: $email, ngo_id: $ngo_id}')
-            http_request POST "${BASE_URL}/volunteers" "${VOLUNTEER_PAYLOAD}" \
-              | jq -e '.volunteer_id | type == "string" and length > 0' >/dev/null
-            http_request GET "${BASE_URL}/volunteers/${NGO_ID}" | jq -e 'type == "array"' >/dev/null
-
-            DONATION_PAYLOAD=$(jq -nc \
-              --argjson ngo_id "${NGO_ID}" \
-              --arg donor_name "APM smoke donor ${TEST_ID}" \
-              '{ngo_id: $ngo_id, amount: 1.25, donor_name: $donor_name}')
-            http_request POST "${BASE_URL}/donations" "${DONATION_PAYLOAD}" \
-              | jq -e '.status == "APPROVED"' >/dev/null
-            http_request GET "${BASE_URL}/donations" | jq -e 'type == "array"' >/dev/null
-
-            CALLS=$((CALLS + 6))
-            LAST_NGO_ID="${NGO_ID}"
-            sleep 1
-          done
-
-          {
-            echo "### Validação HTTP e Tráfego APM"
-            echo
-            printf -- '- Base URL: `%s`\n' "${BASE_URL}"
-            printf -- '- Ciclos executados: `%s` (`%s` requisições HTTP 2xx)\n' "${ITERATIONS}" "${CALLS}"
-            echo
-          } >> "${GITHUB_STEP_SUMMARY}"
-
-          echo "ngo_id=${LAST_NGO_ID}" >> "${GITHUB_OUTPUT}"
-          echo "result=passed" >> "${GITHUB_OUTPUT}"
+          chmod +x .github/scripts/http-smoke-test.sh
+          .github/scripts/http-smoke-test.sh
