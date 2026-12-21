@@ -89,7 +89,7 @@ variable "latency_p95_critical_seconds" {
 variable "host_down_notify_no_data" {
   description = "Notificar ausência de dados no monitor de conectividade de host (mantenha false em laboratórios efêmeros FinOps)"
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "tags" {

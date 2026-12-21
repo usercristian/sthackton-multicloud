@@ -60,5 +60,5 @@ variable "latency_p95_critical_seconds" {
 variable "host_down_notify_no_data" {
   description = "Habilita alerta de no-data no monitor de conectividade de host (false por padrão para FinOps efêmero)"
   type        = bool
-  default     = false
+  default     = true
 }

@@ -122,7 +122,7 @@ resource "datadog_monitor" "host_connectivity" {
   }
 
   notify_no_data    = var.host_down_notify_no_data
-  no_data_timeframe = var.host_down_notify_no_data ? 10 : null
+  no_data_timeframe = 10
   include_tags      = true
   renotify_interval = 0
   priority          = 1
