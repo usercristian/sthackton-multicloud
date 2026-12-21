@@ -366,6 +366,29 @@ jobs:
               --timeout 10m || echo "Aviso: falha ao remover release Traefik via Helm; prosseguindo com destroy."
           fi
 
+      - name: Limpar dependencias orfas da VPC antes do destroy AWS
+        id: cleanup-aws-vpc
+        if: >-
+          (
+            (inputs.target == 'aws-eks' && (inputs.action == 'destroy-finops' || inputs.action == 'destroy-all')) ||
+            (inputs.target == 'aws-data' && inputs.action == 'destroy-all')
+          ) &&
+          steps.state-preflight.outputs.state_exists == 'true' &&
+          steps.init.outputs.has_resources == 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          VPC_ID=$(terraform -chdir="${TF_WORKING_DIR}" output -raw vpc_id 2>/dev/null || true)
+          PRESERVE_SG_ID=$(terraform -chdir="${TF_WORKING_DIR}" output -raw replica_security_group_id 2>/dev/null || true)
+          ARGS=(--region "${AWS_REGION}")
+          if [[ -n "${VPC_ID}" ]]; then
+            ARGS+=(--vpc-id "${VPC_ID}")
+          fi
+          if [[ -n "${PRESERVE_SG_ID}" ]]; then
+            ARGS+=(--preserve-sg-id "${PRESERVE_SG_ID}")
+          fi
+          python3 .github/scripts/cleanup-aws-vpc-dependencies.py "${ARGS[@]}"
+
       - name: Terraform Plan
         id: plan
         if: inputs.action == 'plan' && steps.state-preflight.outputs.state_exists == 'true'

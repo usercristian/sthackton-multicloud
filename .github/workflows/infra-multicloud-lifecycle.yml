@@ -104,7 +104,6 @@ jobs:
       OCI_CLI_COMPARTMENT: ${{ secrets.OCI_COMPARTMENT_OCID }}
       OCI_CLI_REGION: sa-saopaulo-1
       OKE_CLUSTER_ID: ${{ needs['oci-stage-2'].outputs.oke_cluster_id }}
-      OCI_DISCOVERY_DIR: ${{ runner.temp }}/oci-traefik-discovery
     steps:
       - name: Checkout do código
         uses: actions/checkout@v4
@@ -133,6 +132,8 @@ jobs:
           : "${OCI_CLI_FINGERPRINT:?Fingerprint OCI ausente}"
           : "${OCI_CLI_KEY_CONTENT:?Chave OCI ausente}"
           : "${OCI_CLI_COMPARTMENT:?Compartment OCI ausente}"
+          OCI_DISCOVERY_DIR="${RUNNER_TEMP}/oci-traefik-discovery"
+          echo "OCI_DISCOVERY_DIR=${OCI_DISCOVERY_DIR}" >> "${GITHUB_ENV}"
           mkdir -m 700 -p "${OCI_DISCOVERY_DIR}"
           umask 077
           python3 .github/scripts/k8s-secret-helper.py write-pem-key \
@@ -336,6 +337,7 @@ jobs:
         run: |
           set -euo pipefail
           set +x
+          OCI_DISCOVERY_DIR="${OCI_DISCOVERY_DIR:-${RUNNER_TEMP}/oci-traefik-discovery}"
           cleanup_local() {
             rm -f -- \
               "${OCI_DISCOVERY_DIR}/config" \
