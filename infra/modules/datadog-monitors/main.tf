@@ -4,7 +4,7 @@ locals {
   apm_scope          = "${local.services_scope},${local.environments_scope}"
   host_check_scope   = join(",", [for env_name in var.monitored_environments : "\"env:${env_name}\""])
 
-  webhook_enabled = trimspace(var.github_repository) != "" && trimspace(var.github_dispatch_token) != ""
+  webhook_enabled = trimspace(var.github_repository) != "" && nonsensitive(trimspace(var.github_dispatch_token) != "")
   self_healing_webhook_names = local.webhook_enabled ? {
     for svc in var.monitored_services : svc => "${var.self_healing_webhook_name}-${svc}"
   } : {}
