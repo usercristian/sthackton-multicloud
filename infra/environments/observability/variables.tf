@@ -46,13 +46,13 @@ variable "error_rate_critical_threshold" {
 }
 
 variable "http_4xx_rate_warning_threshold" {
-  description = "Limiar warning (%) para taxa de erros HTTP 4xx"
+  description = "Limiar warning (contagem de spans em 5m) para erros HTTP 4xx"
   type        = number
   default     = 10
 }
 
 variable "http_4xx_rate_critical_threshold" {
-  description = "Limiar critical (%) para taxa de erros HTTP 4xx"
+  description = "Limiar critical (contagem de spans em 5m) para erros HTTP 4xx"
   type        = number
   default     = 20
 }

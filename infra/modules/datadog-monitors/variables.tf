@@ -65,24 +65,24 @@ variable "error_rate_critical_threshold" {
 }
 
 variable "http_4xx_rate_warning_threshold" {
-  description = "Limiar de alerta (warning) em percentual para taxa de erros HTTP 4xx"
+  description = "Limiar de alerta (warning) em contagem de spans HTTP 4xx nos últimos 5 minutos"
   type        = number
   default     = 10
 
   validation {
-    condition     = var.http_4xx_rate_warning_threshold > 0 && var.http_4xx_rate_warning_threshold < 100
-    error_message = "http_4xx_rate_warning_threshold deve estar entre 0 e 100."
+    condition     = var.http_4xx_rate_warning_threshold > 0
+    error_message = "http_4xx_rate_warning_threshold deve ser maior que zero."
   }
 }
 
 variable "http_4xx_rate_critical_threshold" {
-  description = "Limiar crítico (critical) em percentual para taxa de erros HTTP 4xx"
+  description = "Limiar crítico (critical) em contagem de spans HTTP 4xx nos últimos 5 minutos"
   type        = number
   default     = 20
 
   validation {
-    condition     = var.http_4xx_rate_critical_threshold > var.http_4xx_rate_warning_threshold && var.http_4xx_rate_critical_threshold <= 100
-    error_message = "http_4xx_rate_critical_threshold deve ser maior que http_4xx_rate_warning_threshold e no máximo 100."
+    condition     = var.http_4xx_rate_critical_threshold > var.http_4xx_rate_warning_threshold
+    error_message = "http_4xx_rate_critical_threshold deve ser maior que http_4xx_rate_warning_threshold."
   }
 }
 

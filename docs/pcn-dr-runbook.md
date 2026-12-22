@@ -48,7 +48,7 @@ flowchart TB
 
 | Serviço / Camada | RTO Alvo | RPO Alvo | Mecanismo Técnico | Limitações Reais Documentadas |
 |---|---:|---:|---|---|
-| `donation-service` (PostgreSQL `donations`) | 30 min | 5 min | Replicação lógica unidirecional PostgreSQL 15 (OCI -> AWS) sobre SSL/TLS + failover de computação via `dr-failover-and-chaos.yml` (`operation=failover-eks-to-oke`) | A replicação lógica é assíncrona; não garante RPO ~0 sem monitoramento contínuo de lag WAL (`pg_stat_subscription`). Promoção na AWS exige execução controlada de `solidarytech-pg-promote.sh --confirm-promote` para encerrar subscriptions e recalibrar `donations_id_seq` via `setval()`. |
+| `donation-service` (PostgreSQL `donations`) | 30 min | 5 min | Replicação lógica unidirecional PostgreSQL 15 (OCI -> AWS) sobre SSL/TLS + failover de computação via `dr-failover-and-chaos.yml` (`operation=failover`) | A replicação lógica é assíncrona; não garante RPO ~0 sem monitoramento contínuo de lag WAL (`pg_stat_subscription`). Promoção na AWS exige execução controlada de `solidarytech-pg-promote.sh --confirm-promote` para encerrar subscriptions e recalibrar `donations_id_seq` via `setval()`. |
 | `ngo-service` (PostgreSQL `ngos`) | 30 min | 5 min | Mesmo canal de replicação lógica PostgreSQL 15 (`sub_oci_ngos`) | Mesma natureza assíncrona e exigência de sincronização de `ngos_id_seq` na promoção. O schema inicial na réplica é criado sem seeds para evitar conflito de `UNIQUE (email)` durante `copy_data = true`. |
 | `volunteer-service` (AWS DynamoDB) | 30 min | Contrato gerenciado AWS (PITR por segundo) | Tabela `solidarytech-volunteers` (`PAY_PER_REQUEST`, PITR ativo) consumida pelos dois clusters | Segue o contrato gerenciado do DynamoDB AWS. Em caso de expiração da sessão do AWS Academy Learner Lab (credenciais temporárias STS), as chamadas ao DynamoDB falham até a renovação do bloco `AWS_CREDENTIALS` nos clusters; `/volunteers/health` permanece ativo, mas `GET /volunteers/{ngo_id}` depende da sessão AWS ativa. |
 | Observabilidade Dual-Cloud | 30 min | N/A (telemetria) | OpenTelemetry Collector em `oci-prod` e Collector minimalista em `aws-primary` enviando traces e métricas OTLP para o Datadog SaaS (`deployment.environment=oci-prod` vs `aws-primary`) | Requer `DD_API_KEY` válida sincronizada em `datadog-secret` nos dois clusters. |
@@ -97,7 +97,7 @@ O script executa `ALTER SUBSCRIPTION ... DISABLE`, `SET (slot_name = NONE)`, `DR
 
 Quando a sessão AWS Academy expirar ou o cluster EKS falhar:
 
-1. Execute `.github/workflows/dr-failover-and-chaos.yml` selecionando `operation=failover-eks-to-oke`.
+1. Execute `.github/workflows/dr-failover-and-chaos.yml` selecionando `operation=failover` (e `aws_failure_mode=destroy-eks` ou `scale-zero`).
 2. O workflow valida o estado `ACTIVE` do OKE Warm Standby, libera temporariamente `TCP/6443` apenas para o IPv4 do runner, escala/verifica `ngo-service`, `donation-service` e `volunteer-service`, revoga `TCP/6443` em `if: always()` e executa smoke tests em `/ngos`, `/donations` e `/volunteers/1` via `_reusable-smoke-validation.yml`.
 3. Valide o relatório publicado no `$GITHUB_STEP_SUMMARY` e redirecione clientes/DNS para o endpoint Traefik da OCI.
 

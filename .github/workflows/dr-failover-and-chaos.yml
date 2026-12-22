@@ -15,7 +15,15 @@ on:
           - smoke-apm
           - chaos-self-healing
           - chaos-4xx-alert
-          - failover-eks-to-oke
+          - failover
+      aws_failure_mode:
+        description: "Modo de inducao de falha na AWS (aplicavel somente quando operation = failover)"
+        required: false
+        default: "destroy-eks"
+        type: choice
+        options:
+          - destroy-eks
+          - scale-zero
 
 permissions:
   actions: read
@@ -188,7 +196,7 @@ jobs:
           kubectl get --raw='/readyz' >/dev/null
           kubectl wait --for=condition=Ready nodes --all --timeout=180s
 
-          if [[ "${OPERATION}" == "failover-eks-to-oke" ]]; then
+          if [[ "${OPERATION}" == "failover" ]]; then
             for deploy in ngo-service donation-service volunteer-service; do
               kubectl -n solidarytech scale "deployment/${deploy}" --replicas=1
             done
@@ -248,13 +256,438 @@ jobs:
   smoke-validation:
     name: Smoke / APM Validation
     needs: [prepare-oke-endpoint]
-    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'chaos-4xx-alert'
+    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'chaos-4xx-alert' && inputs.operation != 'failover'
     uses: ./.github/workflows/_reusable-smoke-validation.yml
     with:
       base_url: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
-      mode: ${{ inputs.operation == 'failover-eks-to-oke' && 'dr-smoke' || (inputs.operation == 'chaos-self-healing' && 'health-only' || 'smoke-apm') }}
+      mode: ${{ inputs.operation == 'chaos-self-healing' && 'health-only' || 'smoke-apm' }}
       iterations: ${{ inputs.operation == 'smoke-apm' && 15 || 1 }}
-      allow_volunteers_degraded: ${{ inputs.operation == 'failover-eks-to-oke' }}
+      allow_volunteers_degraded: false
+
+  # =========================================================================
+  # 3B. FAILOVER — ETAPA 1 (PRE-FAILOVER / ANTES: AWS EKS E OCI OKE)
+  # =========================================================================
+  failover-pre-check:
+    name: Failover (Etapa 1) — Pre-check AWS EKS e OCI OKE
+    needs: [prepare-oke-endpoint]
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'failover'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      aws_exists: ${{ steps.discover-aws.outputs.aws_exists }}
+      aws_cluster_name: ${{ steps.discover-aws.outputs.aws_cluster_name }}
+      aws_base_url: ${{ steps.discover-aws.outputs.aws_base_url }}
+      aws_before_status: ${{ steps.probe-before.outputs.aws_before_status }}
+      oke_before_status: ${{ steps.probe-before.outputs.oke_before_status }}
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      OKE_BASE_URL: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.4
+
+      - name: Preparar credenciais AWS unificadas
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+
+      - name: Descobrir cluster AWS EKS e endpoint Traefik
+        id: discover-aws
+        run: |
+          set -euo pipefail
+          set +x
+          AWS_EXISTS="false"
+          CLUSTER_NAME=""
+          AWS_BASE_URL=""
+
+          if CLUSTERS_JSON=$(aws eks list-clusters --region "${AWS_REGION}" --output json 2>/dev/null); then
+            CLUSTER_NAME=$(jq -r '[.clusters[]? | select(contains("solidarytech"))][0] // .clusters[0] // empty' <<<"${CLUSTERS_JSON}")
+          fi
+
+          if [[ -n "${CLUSTER_NAME}" ]]; then
+            AWS_EXISTS="true"
+            export KUBECONFIG="${RUNNER_TEMP}/failover-pre-eks-kubeconfig"
+            if aws eks update-kubeconfig --region "${AWS_REGION}" --name "${CLUSTER_NAME}" --kubeconfig "${KUBECONFIG}" >/dev/null 2>&1; then
+              chmod 600 "${KUBECONFIG}"
+              LB_HOST=$(kubectl -n traefik get service traefik -o json 2>/dev/null \
+                | jq -r '[.status.loadBalancer.ingress[]? | (.hostname // .ip // empty)][0] // empty' || true)
+              if [[ -n "${LB_HOST}" ]]; then
+                AWS_BASE_URL="http://${LB_HOST}"
+              fi
+            fi
+          fi
+
+          {
+            echo "aws_exists=${AWS_EXISTS}"
+            echo "aws_cluster_name=${CLUSTER_NAME}"
+            echo "aws_base_url=${AWS_BASE_URL}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Descoberta AWS EKS: exists=${AWS_EXISTS}, cluster=${CLUSTER_NAME:-n/a}, endpoint=${AWS_BASE_URL:-indisponivel}."
+
+      - name: Testar estado inicial (Antes) de AWS EKS e OCI OKE
+        id: probe-before
+        env:
+          AWS_BASE_URL: ${{ steps.discover-aws.outputs.aws_base_url }}
+        run: |
+          set -euo pipefail
+          set +x
+          probe_cluster() {
+            local label="$1"
+            local base_url="$2"
+            if [[ -z "${base_url}" ]]; then
+              echo "Offline / Indisponivel"
+              return 0
+            fi
+            local ok_count=0
+            local details=""
+            for path in /ngos/health /donations/health /volunteers/health; do
+              local code
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 8 "${base_url}${path}" 2>/dev/null || echo "ERR")
+              if [[ "${code}" == "200" ]]; then
+                ok_count=$((ok_count + 1))
+              fi
+              details="${details} ${path}=${code}"
+            done
+            if (( ok_count == 3 )); then
+              echo "Ativo / HTTP 200 (3/3)"
+            elif (( ok_count > 0 )); then
+              echo "Degradado (${ok_count}/3 HTTP 200)"
+            else
+              echo "Offline / Indisponivel"
+            fi
+            echo "Probe ${label}:${details}" >&2
+          }
+
+          AWS_STATUS=$(probe_cluster "AWS-EKS" "${AWS_BASE_URL}")
+          OKE_STATUS=$(probe_cluster "OCI-OKE" "${OKE_BASE_URL}")
+          {
+            echo "aws_before_status=${AWS_STATUS}"
+            echo "oke_before_status=${OKE_STATUS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Limpar credenciais temporárias AWS
+        if: always()
+        run: |
+          rm -f -- "${RUNNER_TEMP}/aws-credentials" "${RUNNER_TEMP}/failover-pre-eks-kubeconfig"
+
+  # =========================================================================
+  # 3C. FAILOVER — ETAPA 2A (MODO destroy-eks: REUSO DE _reusable-terraform-aws)
+  # =========================================================================
+  failover-destroy-eks:
+    name: Failover (Etapa 2) — Destroy aws-eks (destroy-finops)
+    needs: [failover-pre-check]
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'failover' && inputs.aws_failure_mode == 'destroy-eks'
+    uses: ./.github/workflows/_reusable-terraform-aws.yml
+    with:
+      target: aws-eks
+      action: destroy-finops
+      run_preflight: false
+    secrets:
+      AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+
+  # =========================================================================
+  # 3D. FAILOVER — ETAPA 3A (POS-FAILOVER / DEPOIS PARA destroy-eks)
+  # =========================================================================
+  failover-verify-after-destroy:
+    name: Failover (Etapa 3) — Validar AWS offline e OCI HTTP 200
+    needs: [prepare-oke-endpoint, failover-pre-check, failover-destroy-eks]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.operation == 'failover' && inputs.aws_failure_mode == 'destroy-eks' && needs['failover-destroy-eks'].result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      aws_after_status: ${{ steps.verify.outputs.aws_after_status }}
+      oke_after_status: ${{ steps.verify.outputs.oke_after_status }}
+    env:
+      AWS_BASE_URL: ${{ needs['failover-pre-check'].outputs.aws_base_url }}
+      OKE_BASE_URL: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
+    steps:
+      - name: Confirmar AWS EKS indisponível e OCI OKE saudável
+        id: verify
+        run: |
+          set -euo pipefail
+          set +x
+
+          check_aws_offline() {
+            local url="$1"
+            if [[ -z "${url}" ]]; then
+              echo "Offline / Indisponivel"
+              return 0
+            fi
+            local attempt code
+            for attempt in 1 2 3 4 5 6; do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 8 "${url}/donations/health" 2>/dev/null || echo "000")
+              if [[ "${code}" == "000" || "${code}" == "503" ]]; then
+                echo "Offline / Indisponivel"
+                return 0
+              fi
+              echo "Tentativa ${attempt}: AWS ainda respondeu HTTP ${code}; aguardando 10s..." >&2
+              sleep 10
+            done
+            echo "Ainda acessivel (HTTP ${code})"
+            return 1
+          }
+
+          AWS_AFTER="Offline / Indisponivel"
+          AWS_OFFLINE_OK=true
+          if ! AWS_AFTER=$(check_aws_offline "${AWS_BASE_URL}"); then
+            AWS_OFFLINE_OK=false
+          fi
+
+          OKE_OK_COUNT=0
+          for path in /ngos/health /donations/health /volunteers/health; do
+            code="000"
+            for attempt in 1 2 3; do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "${OKE_BASE_URL}${path}" 2>/dev/null || echo "000")
+              if [[ "${code}" == "200" ]]; then
+                break
+              fi
+              sleep 3
+            done
+            echo "OCI OKE GET ${path} -> HTTP ${code}"
+            if [[ "${code}" == "200" ]]; then
+              OKE_OK_COUNT=$((OKE_OK_COUNT + 1))
+            fi
+          done
+
+          if (( OKE_OK_COUNT == 3 )); then
+            OKE_AFTER="Ativo / HTTP 200 (3/3)"
+          else
+            OKE_AFTER="Degradado (${OKE_OK_COUNT}/3 HTTP 200)"
+          fi
+
+          {
+            echo "aws_after_status=${AWS_AFTER}"
+            echo "oke_after_status=${OKE_AFTER}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [[ "${AWS_OFFLINE_OK}" != "true" ]]; then
+            echo "ERRO: Endpoint do AWS EKS ainda respondeu apos destroy-finops." >&2
+            exit 1
+          fi
+          if (( OKE_OK_COUNT < 3 )); then
+            echo "ERRO: OCI OKE nao retornou HTTP 200 em todos os endpoints de health (${OKE_OK_COUNT}/3)." >&2
+            exit 1
+          fi
+
+  # =========================================================================
+  # 3E. FAILOVER — ETAPAS 2B/3B (MODO scale-zero COM RESTAURACAO AUTOMATICA)
+  # =========================================================================
+  failover-scale-zero-and-verify:
+    name: Failover (Etapas 2-3) — Scale-zero EKS, validar e restaurar
+    needs: [prepare-oke-endpoint, failover-pre-check]
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'failover' && inputs.aws_failure_mode == 'scale-zero'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      aws_after_status: ${{ steps.verify.outputs.aws_after_status }}
+      oke_after_status: ${{ steps.verify.outputs.oke_after_status }}
+      restore_status: ${{ steps.restore.outputs.restore_status }}
+      argocd_status: ${{ steps.restore.outputs.argocd_status }}
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_CLUSTER_NAME: ${{ needs['failover-pre-check'].outputs.aws_cluster_name }}
+      AWS_BASE_URL: ${{ needs['failover-pre-check'].outputs.aws_base_url }}
+      OKE_BASE_URL: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.36.4
+
+      - name: Preparar credenciais AWS e kubeconfig do EKS
+        id: eks-auth
+        env:
+          AWS_CREDENTIALS: ${{ secrets.AWS_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 .github/scripts/prepare-aws-credentials.py
+          if [[ -z "${AWS_CLUSTER_NAME}" ]]; then
+            echo "ERRO: Nenhum cluster AWS EKS ativo encontrado para o modo scale-zero." >&2
+            exit 1
+          fi
+          export KUBECONFIG="${RUNNER_TEMP}/failover-scale-eks-kubeconfig"
+          echo "KUBECONFIG=${KUBECONFIG}" >> "${GITHUB_ENV}"
+          aws eks update-kubeconfig --region "${AWS_REGION}" --name "${AWS_CLUSTER_NAME}" --kubeconfig "${KUBECONFIG}" >/dev/null
+          chmod 600 "${KUBECONFIG}"
+          kubectl get --raw='/readyz' >/dev/null
+          echo "ready=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Pausar ArgoCD (se presente) e escalar deployments EKS para 0
+        id: scale-down
+        run: |
+          set -euo pipefail
+          set +x
+          ARGOCD_APP=$(kubectl -n argocd get applications.argoproj.io -o json 2>/dev/null \
+            | jq -r '[.items[]? | select((.spec.destination.namespace // "") == "solidarytech") | .metadata.name][0] // empty' || true)
+
+          if [[ -n "${ARGOCD_APP}" ]]; then
+            PREV_AUTOMATED_FILE="${RUNNER_TEMP}/aws-eks-argocd-automated.json"
+            PREV_AUTOMATED=$(kubectl -n argocd get applications.argoproj.io "${ARGOCD_APP}" -o json \
+              | jq -c '.spec.syncPolicy.automated // empty')
+            if [[ -n "${PREV_AUTOMATED}" ]]; then
+              printf '%s\n' "${PREV_AUTOMATED}" > "${PREV_AUTOMATED_FILE}"
+            else
+              printf '{"prune":true,"selfHeal":true}\n' > "${PREV_AUTOMATED_FILE}"
+            fi
+            {
+              echo "argocd_app=${ARGOCD_APP}"
+              echo "argocd_paused=true"
+            } >> "${GITHUB_OUTPUT}"
+            kubectl -n argocd patch applications.argoproj.io "${ARGOCD_APP}" \
+              --type merge \
+              -p '{"spec":{"syncPolicy":{"automated":null}}}'
+            echo "ArgoCD Application '${ARGOCD_APP}' pausada temporariamente no EKS."
+          else
+            {
+              echo "argocd_app="
+              echo "argocd_paused=false"
+            } >> "${GITHUB_OUTPUT}"
+            echo "Nenhuma Application do ArgoCD encontrada para solidarytech no EKS; prosseguindo com scale-zero."
+          fi
+
+          echo "scaled_down=true" >> "${GITHUB_OUTPUT}"
+          for deploy in ngo-service donation-service volunteer-service; do
+            kubectl -n solidarytech scale "deployment/${deploy}" --replicas=0
+          done
+          for deploy in ngo-service donation-service volunteer-service; do
+            for attempt in $(seq 1 24); do
+              READY=$(kubectl -n solidarytech get "deployment/${deploy}" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+              if [[ -z "${READY}" || "${READY}" == "0" ]]; then
+                break
+              fi
+              sleep 5
+            done
+            echo "Deployment ${deploy} escalado para 0 replicas no EKS."
+          done
+
+      - name: Confirmar AWS EKS indisponível e OCI OKE saudável
+        id: verify
+        run: |
+          set -euo pipefail
+          set +x
+
+          AWS_AFTER="Offline / Indisponivel"
+          AWS_OFFLINE_OK=false
+          if [[ -z "${AWS_BASE_URL}" ]]; then
+            AWS_OFFLINE_OK=true
+          else
+            for attempt in 1 2 3 4 5 6; do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 8 "${AWS_BASE_URL}/donations/health" 2>/dev/null || echo "000")
+              if [[ "${code}" == "000" || "${code}" == "503" ]]; then
+                AWS_OFFLINE_OK=true
+                AWS_AFTER="Offline / Indisponivel"
+                break
+              fi
+              echo "Tentativa ${attempt}: AWS ainda respondeu HTTP ${code}; aguardando 10s..." >&2
+              sleep 10
+            done
+            if [[ "${AWS_OFFLINE_OK}" != "true" ]]; then
+              AWS_AFTER="Ainda acessivel (HTTP ${code})"
+            fi
+          fi
+
+          OKE_OK_COUNT=0
+          for path in /ngos/health /donations/health /volunteers/health; do
+            code="000"
+            for attempt in 1 2 3; do
+              code=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 "${OKE_BASE_URL}${path}" 2>/dev/null || echo "000")
+              if [[ "${code}" == "200" ]]; then
+                break
+              fi
+              sleep 3
+            done
+            echo "OCI OKE GET ${path} -> HTTP ${code}"
+            if [[ "${code}" == "200" ]]; then
+              OKE_OK_COUNT=$((OKE_OK_COUNT + 1))
+            fi
+          done
+
+          if (( OKE_OK_COUNT == 3 )); then
+            OKE_AFTER="Ativo / HTTP 200 (3/3)"
+          else
+            OKE_AFTER="Degradado (${OKE_OK_COUNT}/3 HTTP 200)"
+          fi
+
+          {
+            echo "aws_after_status=${AWS_AFTER}"
+            echo "oke_after_status=${OKE_AFTER}"
+          } >> "${GITHUB_OUTPUT}"
+
+          if [[ "${AWS_OFFLINE_OK}" != "true" ]]; then
+            echo "ERRO: Endpoint do AWS EKS ainda respondeu apos scale-zero." >&2
+            exit 1
+          fi
+          if (( OKE_OK_COUNT < 3 )); then
+            echo "ERRO: OCI OKE nao retornou HTTP 200 em todos os endpoints de health (${OKE_OK_COUNT}/3)." >&2
+            exit 1
+          fi
+
+      - name: Restaurar deployments do EKS e reativar ArgoCD (obrigatorio)
+        id: restore
+        if: always() && steps.eks-auth.outputs.ready == 'true' && steps.scale-down.outputs.scaled_down == 'true'
+        env:
+          ARGOCD_APP: ${{ steps.scale-down.outputs.argocd_app }}
+          ARGOCD_PAUSED: ${{ steps.scale-down.outputs.argocd_paused }}
+        run: |
+          set -euo pipefail
+          set +x
+          RESTORE_OK=true
+          for deploy in ngo-service donation-service volunteer-service; do
+            kubectl -n solidarytech scale "deployment/${deploy}" --replicas=1
+          done
+          for deploy in ngo-service donation-service volunteer-service; do
+            if ! kubectl -n solidarytech rollout status "deployment/${deploy}" --timeout=300s; then
+              RESTORE_OK=false
+            fi
+          done
+
+          ARGOCD_STATUS="nao presente no EKS (gerenciado no OCI OKE)"
+          if [[ "${ARGOCD_PAUSED}" == "true" && -n "${ARGOCD_APP}" ]]; then
+            PREV_AUTOMATED_FILE="${RUNNER_TEMP}/aws-eks-argocd-automated.json"
+            if [[ -s "${PREV_AUTOMATED_FILE}" ]]; then
+              AUTOMATED_JSON=$(cat "${PREV_AUTOMATED_FILE}")
+            else
+              AUTOMATED_JSON='{"prune":true,"selfHeal":true}'
+            fi
+            kubectl -n argocd patch applications.argoproj.io "${ARGOCD_APP}" \
+              --type merge \
+              -p "{\"spec\":{\"syncPolicy\":{\"automated\":${AUTOMATED_JSON}}}}"
+            rm -f -- "${PREV_AUTOMATED_FILE}"
+            ARGOCD_STATUS="reativado (${ARGOCD_APP})"
+          fi
+
+          if [[ "${RESTORE_OK}" == "true" ]]; then
+            RESTORE_STATUS="restaurado (replicas=1, Ready)"
+          else
+            RESTORE_STATUS="falha parcial no rollout"
+          fi
+          {
+            echo "restore_status=${RESTORE_STATUS}"
+            echo "argocd_status=${ARGOCD_STATUS}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Restauracao EKS: ${RESTORE_STATUS}; ArgoCD: ${ARGOCD_STATUS}."
+          if [[ "${RESTORE_OK}" != "true" ]]; then
+            exit 1
+          fi
+
+      - name: Limpar credenciais temporárias AWS
+        if: always()
+        run: |
+          rm -f -- "${RUNNER_TEMP}/aws-credentials" "${RUNNER_TEMP}/failover-scale-eks-kubeconfig" "${RUNNER_TEMP}/aws-eks-argocd-automated.json"
 
   # =========================================================================
   # 4. EXPERIMENTO CONTROLADO DE CHAOS E VALIDAÇÃO DO SELF-HEALING
@@ -576,7 +1009,15 @@ jobs:
   execution-summary:
     name: Resumo consolidado DR / SRE
     if: always()
-    needs: [prepare-oke-endpoint, smoke-validation, chaos-experiment, chaos-4xx-alert]
+    needs:
+      - prepare-oke-endpoint
+      - smoke-validation
+      - failover-pre-check
+      - failover-destroy-eks
+      - failover-verify-after-destroy
+      - failover-scale-zero-and-verify
+      - chaos-experiment
+      - chaos-4xx-alert
     runs-on: ubuntu-latest
     steps:
       - name: Publicar resumo consolidado
@@ -584,11 +1025,20 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           OPERATION: ${{ inputs.operation || 'smoke-apm' }}
+          AWS_FAILURE_MODE: ${{ inputs.aws_failure_mode || 'destroy-eks' }}
           PREP_STATUS: ${{ needs['prepare-oke-endpoint'].result }}
           SMOKE_STATUS: ${{ needs['smoke-validation'].result }}
           CHAOS_STATUS: ${{ needs['chaos-experiment'].result }}
           CHAOS_4XX_STATUS: ${{ needs['chaos-4xx-alert'].result }}
           BASE_URL: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
+          AWS_BEFORE: ${{ needs['failover-pre-check'].outputs.aws_before_status }}
+          OKE_BEFORE: ${{ needs['failover-pre-check'].outputs.oke_before_status }}
+          AWS_AFTER_DESTROY: ${{ needs['failover-verify-after-destroy'].outputs.aws_after_status }}
+          OKE_AFTER_DESTROY: ${{ needs['failover-verify-after-destroy'].outputs.oke_after_status }}
+          AWS_AFTER_SCALE: ${{ needs['failover-scale-zero-and-verify'].outputs.aws_after_status }}
+          OKE_AFTER_SCALE: ${{ needs['failover-scale-zero-and-verify'].outputs.oke_after_status }}
+          RESTORE_STATUS: ${{ needs['failover-scale-zero-and-verify'].outputs.restore_status }}
+          ARGOCD_STATUS: ${{ needs['failover-scale-zero-and-verify'].outputs.argocd_status }}
         run: |
           set -u
           {
@@ -597,17 +1047,33 @@ jobs:
             echo "| Etapa | Resultado |"
             echo "|---|---|"
             printf '| Gatilho / Operação | `%s` / `%s` |\n' "${EVENT_NAME}" "${OPERATION}"
+            if [[ "${OPERATION}" == "failover" ]]; then
+              printf '| Modo de falha AWS | `%s` |\n' "${AWS_FAILURE_MODE}"
+            fi
             printf '| Preparação OKE e Endpoint | `%s` (`%s`) |\n' "${PREP_STATUS:-ignorado}" "${BASE_URL:-n/a}"
             printf '| Validação HTTP / APM | `%s` |\n' "${SMOKE_STATUS:-ignorado}"
             printf '| Experimento Chaos (SRE Self-Healing) | `%s` |\n' "${CHAOS_STATUS:-ignorado}"
             printf '| Experimento Chaos (Alerta HTTP 4xx) | `%s` |\n' "${CHAOS_4XX_STATUS:-ignorado}"
             echo
-            if [[ "${OPERATION}" == "failover-eks-to-oke" ]]; then
-              echo "### Passos de Failback Controlado (OCI -> AWS)"
+            if [[ "${OPERATION}" == "failover" ]]; then
+              AWS_AFTER="${AWS_AFTER_DESTROY:-${AWS_AFTER_SCALE:-n/a}}"
+              OKE_AFTER="${OKE_AFTER_DESTROY:-${OKE_AFTER_SCALE:-n/a}}"
+              echo "### Comparativo Antes vs Depois (${AWS_FAILURE_MODE})"
               echo
-              echo "1. Renove a sessão no AWS Academy Learner Lab e atualize `AWS_CREDENTIALS`."
-              echo "2. Execute `infra-multicloud-lifecycle.yml` (`action=apply`) para validar o preflight e restaurar `aws-data` / `aws-eks`."
-              echo "3. Execute `gitops-multicloud-bootstrap.yml` para sincronizar `aws-primary` e `oci-prod` em paralelo."
-              echo "4. Caso a réplica PostgreSQL 15 tenha sido promovida, resincronize antes de reativar subscriptions para evitar split-brain."
+              echo "| Ambiente | Antes (Pre-failover) | Depois (Pos-failover) |"
+              echo "|---|---|---|"
+              printf '| Primario AWS EKS | %s | %s |\n' "${AWS_BEFORE:-n/a}" "${AWS_AFTER}"
+              printf '| Secundario OCI OKE | %s | %s |\n' "${OKE_BEFORE:-n/a}" "${OKE_AFTER}"
+              echo
+              echo "### Instrucoes de Failback"
+              echo
+              if [[ "${AWS_FAILURE_MODE}" == "destroy-eks" ]]; then
+                echo "1. Execute \`infra-multicloud-lifecycle.yml\` (\`action = apply\`) para reprovisionar o \`aws-eks\` (mantendo \`aws-data\` e \`observability\` preservados)."
+                echo "2. Execute \`gitops-multicloud-bootstrap.yml\` para sincronizar \`aws-primary\` e \`oci-prod\` em paralelo."
+              else
+                printf -- '- Restauracao automatica dos deployments AWS EKS: `%s`\n' "${RESTORE_STATUS:-n/a}"
+                printf -- '- Status ArgoCD no AWS EKS: `%s`\n' "${ARGOCD_STATUS:-n/a}"
+              fi
+              echo
             fi
           } >> "${GITHUB_STEP_SUMMARY}"

@@ -144,7 +144,7 @@ Implementation must follow this incremental order:
   - `ci-apps.yml` (automatic push/PR and direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-ci-devsecops.yml` in parallel per microservice).
   - `infra-multicloud-lifecycle.yml` (single `choice` input `action`: `apply`/`destroy-finops`/`destroy-all`, orchestrating `_reusable-terraform-oci.yml` and `_reusable-terraform-aws.yml` in parallel stages).
   - `gitops-multicloud-bootstrap.yml` (direct `workflow_dispatch` with zero inputs, orchestrating `_reusable-k8s-bootstrap-oci.yml` and `_reusable-k8s-bootstrap-aws.yml` in parallel for OKE and EKS).
-  - `dr-failover-and-chaos.yml` (single `choice` input `operation`: `smoke-apm`/`chaos-self-healing`/`failover-eks-to-oke`, plus `repository_dispatch` for Alertmanager self-healing, orchestrating `_reusable-smoke-validation.yml`).
+  - `dr-failover-and-chaos.yml` (single `choice` input `operation`: `smoke-apm`/`chaos-self-healing`/`chaos-4xx-alert`/`failover`, plus `aws_failure_mode` choice `destroy-eks`/`scale-zero` for `failover`, orchestrating `_reusable-smoke-validation.yml` and `_reusable-terraform-aws.yml`).
 
 ## 6. TESTING, VALIDATION AND WORKFLOW
 
