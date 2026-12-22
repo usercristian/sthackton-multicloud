@@ -48,7 +48,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sre-self-healing-${{ inputs.target_cluster }}-${{ inputs.deployment }}
+  group: sre-self-healing-${{ inputs.target_cluster }}-${{ inputs.namespace }}-${{ inputs.deployment }}
   cancel-in-progress: false
 
 jobs:
@@ -271,7 +271,33 @@ jobs:
           fi
 
           kubectl -n "${TARGET_NAMESPACE}" rollout restart "deployment/${TARGET_DEPLOYMENT}"
-          kubectl -n "${TARGET_NAMESPACE}" rollout status "deployment/${TARGET_DEPLOYMENT}" --timeout=300s
+          if ! kubectl -n "${TARGET_NAMESPACE}" rollout status "deployment/${TARGET_DEPLOYMENT}" --timeout=300s; then
+            echo "ERRO: rollout status falhou/expirou para ${TARGET_NAMESPACE}/${TARGET_DEPLOYMENT}. Coletando diagnostico seguro (sem env/secrets)..." >&2
+            echo "--- deployments / replicasets / pods ---" >&2
+            kubectl -n "${TARGET_NAMESPACE}" get deployments,replicasets,pods -o wide >&2 || true
+            echo "--- status resumido de pods nao-Ready ---" >&2
+            kubectl -n "${TARGET_NAMESPACE}" get pods -o json 2>/dev/null \
+              | jq -r '
+                  .items[]?
+                  | select(any(.status.conditions[]?; .type == "Ready" and .status != "True") or (.status.phase != "Running"))
+                  | {
+                      pod: .metadata.name,
+                      node: (.spec.nodeName // "unscheduled"),
+                      phase: .status.phase,
+                      conditions: [.status.conditions[]? | {type, status, reason, message}],
+                      containers: [.status.containerStatuses[]? | {name, ready, restartCount, state, lastState}]
+                    }
+                ' >&2 || true
+            echo "--- eventos recentes do namespace ---" >&2
+            kubectl -n "${TARGET_NAMESPACE}" get events --sort-by='.lastTimestamp' 2>/dev/null | tail -n 30 >&2 || true
+            {
+              echo "### Falha no rollout status (${TARGET_NAMESPACE}/${TARGET_DEPLOYMENT})"
+              echo
+              echo "Verifique os logs do job para o status resumido dos pods e os eventos recentes do namespace."
+              echo
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
 
           if [[ "${ZERO_RECOVERY}" == "true" ]]; then
             kubectl -n "${TARGET_NAMESPACE}" annotate "deployment/${TARGET_DEPLOYMENT}" "solidarytech.org/chaos-restore-replicas-" || true

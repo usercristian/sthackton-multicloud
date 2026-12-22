@@ -19,8 +19,13 @@ output "host_connectivity_monitor_id" {
 }
 
 output "self_healing_webhook_name" {
-  description = "Nome do webhook Datadog de self-healing (null quando desabilitado)"
-  value       = length(datadog_webhook.self_healing) > 0 ? datadog_webhook.self_healing[0].name : null
+  description = "Nome do webhook Datadog de self-healing do deployment padrao (null quando desabilitado)"
+  value       = lookup(local.self_healing_webhook_names, var.default_remediation_deployment, null)
+}
+
+output "self_healing_webhook_names" {
+  description = "Mapa de nomes dos webhooks Datadog de self-healing por servico"
+  value       = local.self_healing_webhook_names
 }
 
 output "synthetics_test_ids" {

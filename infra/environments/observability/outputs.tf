@@ -19,8 +19,13 @@ output "host_connectivity_monitor_id" {
 }
 
 output "self_healing_webhook_name" {
-  description = "Nome do webhook Datadog de self-healing"
+  description = "Nome do webhook Datadog de self-healing do deployment padrao"
   value       = module.datadog_monitors.self_healing_webhook_name
+}
+
+output "self_healing_webhook_names" {
+  description = "Mapa de nomes dos webhooks Datadog de self-healing por servico"
+  value       = module.datadog_monitors.self_healing_webhook_names
 }
 
 output "synthetics_test_ids" {

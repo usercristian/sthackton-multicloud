@@ -4,8 +4,16 @@ locals {
   apm_scope          = "${local.services_scope},${local.environments_scope}"
   host_check_scope   = join(",", [for env_name in var.monitored_environments : "\"env:${env_name}\""])
 
-  webhook_enabled             = trimspace(var.github_repository) != "" && trimspace(var.github_dispatch_token) != ""
-  self_healing_webhook_handle = local.webhook_enabled ? "@webhook-${var.self_healing_webhook_name}" : ""
+  webhook_enabled = trimspace(var.github_repository) != "" && trimspace(var.github_dispatch_token) != ""
+  self_healing_webhook_names = local.webhook_enabled ? {
+    for svc in var.monitored_services : svc => "${var.self_healing_webhook_name}-${svc}"
+  } : {}
+  self_healing_webhook_handles = {
+    for svc, name in local.self_healing_webhook_names : svc => "@webhook-${name}"
+  }
+  http_5xx_webhook_routes = local.webhook_enabled ? join("\n", [
+    for svc in var.monitored_services : "{{#is_match \"service.name\" \"${svc}\"}}@webhook-${var.self_healing_webhook_name}-${svc}{{/is_match}}"
+  ]) : ""
 
   service_health_paths = {
     "ngo-service"       = "/ngos/health"
@@ -27,9 +35,9 @@ locals {
 }
 
 resource "datadog_webhook" "self_healing" {
-  count = local.webhook_enabled ? 1 : 0
+  for_each = local.webhook_enabled ? toset(var.monitored_services) : toset([])
 
-  name      = var.self_healing_webhook_name
+  name      = "${var.self_healing_webhook_name}-${each.key}"
   url       = "https://api.github.com/repos/${var.github_repository}/actions/workflows/sre-self-healing.yml/dispatches"
   encode_as = "json"
 
@@ -44,7 +52,7 @@ resource "datadog_webhook" "self_healing" {
     inputs = {
       target_cluster = "oci-oke"
       namespace      = "solidarytech"
-      deployment     = var.default_remediation_deployment
+      deployment     = each.key
       reason         = "$EVENT_TITLE"
       source         = "datadog-webhook"
     }
@@ -70,7 +78,7 @@ resource "datadog_monitor" "http_5xx_error_rate" {
     {{#is_alert}}
     Incidente crítico: taxa de erros HTTP 5xx acima de ${var.error_rate_critical_threshold}% em {{service.name}} ({{env.name}}).
     ${var.jira_notification_handle}
-    ${local.self_healing_webhook_handle}
+    ${local.http_5xx_webhook_routes}
     {{/is_alert}}
 
     {{#is_recovery}}
@@ -257,7 +265,7 @@ resource "datadog_synthetics_test" "service_health" {
     {{#is_alert}}
     Incidente crítico: serviço ${each.key} indisponível (service is down).
     ${var.jira_notification_handle}
-    ${local.self_healing_webhook_handle}
+    ${lookup(local.self_healing_webhook_handles, each.key, "")}
     {{/is_alert}}
 
     {{#is_recovery}}
