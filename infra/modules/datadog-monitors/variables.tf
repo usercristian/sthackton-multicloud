@@ -64,6 +64,28 @@ variable "error_rate_critical_threshold" {
   }
 }
 
+variable "http_4xx_rate_warning_threshold" {
+  description = "Limiar de alerta (warning) em percentual para taxa de erros HTTP 4xx"
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.http_4xx_rate_warning_threshold > 0 && var.http_4xx_rate_warning_threshold < 100
+    error_message = "http_4xx_rate_warning_threshold deve estar entre 0 e 100."
+  }
+}
+
+variable "http_4xx_rate_critical_threshold" {
+  description = "Limiar crítico (critical) em percentual para taxa de erros HTTP 4xx"
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.http_4xx_rate_critical_threshold > var.http_4xx_rate_warning_threshold && var.http_4xx_rate_critical_threshold <= 100
+    error_message = "http_4xx_rate_critical_threshold deve ser maior que http_4xx_rate_warning_threshold e no máximo 100."
+  }
+}
+
 variable "latency_p95_warning_seconds" {
   description = "Limiar de alerta (warning) em segundos para latência HTTP p95"
   type        = number

@@ -95,6 +95,47 @@ resource "datadog_monitor" "http_5xx_error_rate" {
   depends_on = [datadog_webhook.self_healing]
 }
 
+resource "datadog_monitor" "http_4xx_error_rate" {
+  name = "[SolidaryTech] Taxa de erros HTTP 4xx elevada ({{service.name}} / {{env.name}})"
+  type = "query alert"
+
+  query = "sum(last_5m):(default_zero(sum:${var.trace_metric_prefix}.hits{${local.apm_scope},http.status_class:4xx} by {service,env}.as_count()) / sum:${var.trace_metric_prefix}.hits{${local.apm_scope}} by {service,env}.as_count()) * 100 > ${var.http_4xx_rate_critical_threshold}"
+
+  message = <<-EOT
+    A proporção de respostas HTTP 4xx no serviço {{service.name}} (ambiente {{env.name}}) ultrapassou o limiar configurado nos últimos 5 minutos.
+
+    Impacto: aumento anormal de erros de cliente (400/404/422) detectados no APM sem acionamento de self-healing automático.
+    Ação recomendada: inspecionar payloads, rotas requisitadas e logs correlacionados via trace_id no namespace solidarytech.
+
+    {{#is_warning}}
+    Alerta de aviso: taxa de erros HTTP 4xx acima de ${var.http_4xx_rate_warning_threshold}% em {{service.name}} ({{env.name}}).
+    {{/is_warning}}
+
+    {{#is_alert}}
+    Alerta de erro de cliente: taxa de erros HTTP 4xx acima de ${var.http_4xx_rate_critical_threshold}% em {{service.name}} ({{env.name}}).
+    ${var.jira_notification_handle}
+    {{/is_alert}}
+
+    {{#is_recovery}}
+    Recuperação: taxa de erros HTTP 4xx normalizada em {{service.name}} ({{env.name}}).
+    ${var.jira_notification_handle}
+    {{/is_recovery}}
+  EOT
+
+  monitor_thresholds {
+    warning  = tostring(var.http_4xx_rate_warning_threshold)
+    critical = tostring(var.http_4xx_rate_critical_threshold)
+  }
+
+  notify_no_data      = false
+  require_full_window = false
+  include_tags        = true
+  renotify_interval   = 0
+  priority            = 3
+
+  tags = concat(local.base_datadog_tags, ["sli:client_errors", "signal:http_4xx"])
+}
+
 resource "datadog_monitor" "http_latency_p95" {
   name = "[SolidaryTech] Latência HTTP p95 elevada ({{service.name}} / {{env.name}})"
   type = "query alert"
@@ -200,7 +241,7 @@ resource "datadog_synthetics_test" "service_health" {
   }
 
   options_list {
-    tick_every           = 300
+    tick_every           = 60
     min_failure_duration = 0
     min_location_failed  = 1
 

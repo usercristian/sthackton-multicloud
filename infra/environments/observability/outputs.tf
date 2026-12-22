@@ -3,6 +3,11 @@ output "http_5xx_error_rate_monitor_id" {
   value       = module.datadog_monitors.http_5xx_error_rate_monitor_id
 }
 
+output "http_4xx_error_rate_monitor_id" {
+  description = "ID do monitor Datadog de taxa de erros HTTP 4xx"
+  value       = module.datadog_monitors.http_4xx_error_rate_monitor_id
+}
+
 output "http_latency_p95_monitor_id" {
   description = "ID do monitor Datadog de latência HTTP p95"
   value       = module.datadog_monitors.http_latency_p95_monitor_id

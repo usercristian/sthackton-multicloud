@@ -45,6 +45,18 @@ variable "error_rate_critical_threshold" {
   default     = 5
 }
 
+variable "http_4xx_rate_warning_threshold" {
+  description = "Limiar warning (%) para taxa de erros HTTP 4xx"
+  type        = number
+  default     = 10
+}
+
+variable "http_4xx_rate_critical_threshold" {
+  description = "Limiar critical (%) para taxa de erros HTTP 4xx"
+  type        = number
+  default     = 20
+}
+
 variable "latency_p95_warning_seconds" {
   description = "Limiar warning (s) para latência HTTP p95"
   type        = number

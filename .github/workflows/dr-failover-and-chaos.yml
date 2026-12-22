@@ -14,6 +14,7 @@ on:
         options:
           - smoke-apm
           - chaos-self-healing
+          - chaos-4xx-alert
           - failover-eks-to-oke
 
 permissions:
@@ -247,7 +248,7 @@ jobs:
   smoke-validation:
     name: Smoke / APM Validation
     needs: [prepare-oke-endpoint]
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'chaos-4xx-alert'
     uses: ./.github/workflows/_reusable-smoke-validation.yml
     with:
       base_url: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
@@ -363,17 +364,32 @@ jobs:
             --token-version 2.0.0 --kube-endpoint PUBLIC_ENDPOINT >/dev/null
           chmod 600 "${KUBECONFIG}"
 
-      - name: Simular indisponibilidade e acionar SRE Self-Healing (6 min)
-        id: chaos
-        env:
-          GH_TOKEN: ${{ secrets.SRE_DISPATCH_TOKEN }}
+      - name: Pausar temporariamente auto-sync/selfHeal do ArgoCD
+        id: argocd-pause
         run: |
           set -euo pipefail
           set +x
-          if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "ERRO: secret SRE_DISPATCH_TOKEN nao configurado. Crie um Fine-grained PAT com permissao minima Actions: Read and write e salve em secrets.SRE_DISPATCH_TOKEN." >&2
-            exit 1
+          PREV_AUTOMATED_FILE="${RUNNER_TEMP}/argocd-solidarytech-oci-prod-automated.json"
+          PREV_AUTOMATED=$(kubectl -n argocd get application solidarytech-oci-prod -o json \
+            | jq -c '.spec.syncPolicy.automated // empty')
+          if [[ -n "${PREV_AUTOMATED}" ]]; then
+            printf '%s\n' "${PREV_AUTOMATED}" > "${PREV_AUTOMATED_FILE}"
+          else
+            printf '{"prune":true,"selfHeal":true}\n' > "${PREV_AUTOMATED_FILE}"
           fi
+          echo "paused=true" >> "${GITHUB_OUTPUT}"
+          kubectl -n argocd patch application solidarytech-oci-prod \
+            --type merge \
+            -p '{"spec":{"syncPolicy":{"automated":null}}}'
+          echo "auto-sync/selfHeal pausado temporariamente em argocd/solidarytech-oci-prod."
+
+      - name: Injetar falha e aguardar Self-Healing real via Datadog (8 min)
+        id: chaos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
 
           DEPLOYMENT_JSON=$(kubectl -n solidarytech get "deployment/${TARGET_SERVICE}" -o json)
           ORIGINAL_REPLICAS=$(jq -r '.spec.replicas // 1' <<<"${DEPLOYMENT_JSON}")
@@ -382,44 +398,45 @@ jobs:
           {
             echo "original_replicas=${ORIGINAL_REPLICAS}"
             echo "started=true"
+            echo "started_at=${STARTED_AT}"
           } >> "${GITHUB_OUTPUT}"
 
           kubectl -n solidarytech annotate "deployment/${TARGET_SERVICE}" \
             "solidarytech.org/chaos-restore-replicas=${ORIGINAL_REPLICAS}" --overwrite
           kubectl -n solidarytech scale "deployment/${TARGET_SERVICE}" --replicas=0
+          echo "Falha injetada: ${TARGET_SERVICE} escalado para 0 replicas em ${STARTED_AT}. Aguardando deteccao Datadog -> Jira/Slack -> Webhook -> sre-self-healing.yml."
 
-          gh workflow run sre-self-healing.yml \
-            --repo "${GITHUB_REPOSITORY}" \
-            --ref "${GITHUB_REF_NAME}" \
-            -f target_cluster=oci-oke \
-            -f namespace=solidarytech \
-            -f deployment="${TARGET_SERVICE}" \
-            -f reason="Chaos experiment controlled outage (${GITHUB_RUN_ID})" \
-            -f source=chaos-experiment
-
-          DEADLINE=$((SECONDS + 360))
+          DEADLINE=$((SECONDS + 480))
+          MATCHED_RUN_ID=""
           while (( SECONDS < DEADLINE )); do
-            RUNS_JSON=$(gh api \
+            RUNS_JSON=$(gh api --method GET \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/sre-self-healing.yml/runs" \
               -f event=workflow_dispatch \
               -f "created=>=${STARTED_AT}")
             RUN_RESULT=$(jq -r --arg svc "${TARGET_SERVICE}" '
               [.workflow_runs[]?
                 | select(.event == "workflow_dispatch")
-                | select(.display_title | contains($svc))]
+                | select((.display_title // "") | contains($svc))]
               | sort_by(.created_at) | last
-              | if . == null then "" else [.status, (.conclusion // "")] | @tsv end
+              | if . == null then "" else [(.id | tostring), .status, (.conclusion // ""), (.html_url // "")] | @tsv end
             ' <<<"${RUNS_JSON}")
+
+            RUN_ID=""
             RUN_STATUS=""
             RUN_CONCLUSION=""
+            RUN_URL=""
             if [[ -n "${RUN_RESULT}" ]]; then
-              IFS=$'\t' read -r RUN_STATUS RUN_CONCLUSION <<<"${RUN_RESULT}"
+              IFS=$'\t' read -r RUN_ID RUN_STATUS RUN_CONCLUSION RUN_URL <<<"${RUN_RESULT}"
+              if [[ "${RUN_ID}" != "${MATCHED_RUN_ID}" ]]; then
+                MATCHED_RUN_ID="${RUN_ID}"
+                echo "Run detectado de sre-self-healing.yml: id=${RUN_ID} status=${RUN_STATUS} url=${RUN_URL}"
+              fi
             fi
 
             DEP=$(kubectl -n solidarytech get "deployment/${TARGET_SERVICE}" -o json)
             DESIRED=$(jq -r '.spec.replicas // 0' <<<"${DEP}")
             AVAIL=$(jq -r '.status.availableReplicas // 0' <<<"${DEP}")
-            if [[ "${RUN_STATUS}" == "completed" && "${RUN_CONCLUSION}" == "success" && \
+            if [[ -n "${RUN_ID}" && "${RUN_STATUS}" == "completed" && "${RUN_CONCLUSION}" == "success" && \
                   "${DESIRED}" == "${ORIGINAL_REPLICAS}" ]] && (( AVAIL >= ORIGINAL_REPLICAS )); then
               chmod +x .github/scripts/http-smoke-test.sh
               BASE_URL="${BASE_URL}" \
@@ -429,17 +446,17 @@ jobs:
                 RETRY_DELAY_SECONDS="5" \
                 .github/scripts/http-smoke-test.sh
               MTTR=$(( $(date -u +%s) - STARTED_EPOCH ))
-              echo "Self-healing restaurou ${TARGET_SERVICE} em ${MTTR}s."
+              echo "Self-healing automatico (run ${RUN_ID}) restaurou ${TARGET_SERVICE} em ${MTTR}s."
               exit 0
             fi
-            if [[ "${RUN_STATUS}" == "completed" && "${RUN_CONCLUSION}" != "success" ]]; then
-              echo "ERRO: sre-self-healing.yml finalizou com conclusao=${RUN_CONCLUSION}." >&2
+            if [[ -n "${RUN_ID}" && "${RUN_STATUS}" == "completed" && "${RUN_CONCLUSION}" != "success" ]]; then
+              echo "ERRO: sre-self-healing.yml (run ${RUN_ID}) finalizou com conclusao=${RUN_CONCLUSION}." >&2
               exit 1
             fi
-            sleep 10
+            sleep 15
           done
 
-          echo "ERRO: sre-self-healing.yml nao restaurou ${TARGET_SERVICE} em 6 minutos." >&2
+          echo "ERRO: Nenhum run concluido com sucesso de sre-self-healing.yml restaurou ${TARGET_SERVICE} em 8 minutos." >&2
           exit 1
 
       - name: Fallback de restauração do Deployment
@@ -448,9 +465,30 @@ jobs:
           ORIGINAL_REPLICAS: ${{ steps.chaos.outputs.original_replicas }}
         run: |
           set -euo pipefail
-          kubectl -n solidarytech scale "deployment/${TARGET_SERVICE}" --replicas="${ORIGINAL_REPLICAS}"
-          kubectl -n solidarytech rollout status "deployment/${TARGET_SERVICE}" --timeout=300s
+          CURRENT_DESIRED=$(kubectl -n solidarytech get "deployment/${TARGET_SERVICE}" -o jsonpath='{.spec.replicas}')
+          if (( ${CURRENT_DESIRED:-0} < 1 )); then
+            echo "Fallback acionado: restaurando ${TARGET_SERVICE} para ${ORIGINAL_REPLICAS} replica(s)."
+            kubectl -n solidarytech scale "deployment/${TARGET_SERVICE}" --replicas="${ORIGINAL_REPLICAS}"
+            kubectl -n solidarytech rollout status "deployment/${TARGET_SERVICE}" --timeout=300s
+          fi
           kubectl -n solidarytech annotate "deployment/${TARGET_SERVICE}" "solidarytech.org/chaos-restore-replicas-" || true
+
+      - name: Reativar auto-sync/selfHeal do ArgoCD
+        if: always() && steps.argocd-pause.outputs.paused == 'true'
+        run: |
+          set -euo pipefail
+          set +x
+          PREV_AUTOMATED_FILE="${RUNNER_TEMP}/argocd-solidarytech-oci-prod-automated.json"
+          if [[ -s "${PREV_AUTOMATED_FILE}" ]]; then
+            AUTOMATED_JSON=$(cat "${PREV_AUTOMATED_FILE}")
+          else
+            AUTOMATED_JSON='{"prune":true,"selfHeal":true}'
+          fi
+          kubectl -n argocd patch application solidarytech-oci-prod \
+            --type merge \
+            -p "{\"spec\":{\"syncPolicy\":{\"automated\":${AUTOMATED_JSON}}}}"
+          rm -f -- "${PREV_AUTOMATED_FILE}"
+          echo "auto-sync/selfHeal reativado em argocd/solidarytech-oci-prod."
 
       - name: Revogar TCP/6443 e limpar credenciais
         if: always()
@@ -485,12 +523,60 @@ jobs:
           done
 
   # =========================================================================
+  # 4B. EXPERIMENTO CONTROLADO DE ERROS HTTP 4XX (somente alerta Datadog/Jira)
+  # =========================================================================
+  chaos-4xx-alert:
+    name: Chaos HTTP 4xx (alerta sem self-healing)
+    needs: [prepare-oke-endpoint]
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'chaos-4xx-alert'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_URL: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
+      REQUEST_COUNT: "25"
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Disparar rajada controlada HTTP 400 contra donation-service
+        run: |
+          set -euo pipefail
+          set +x
+          COUNT_4XX=0
+          COUNT_OTHER=0
+          for i in $(seq 1 "${REQUEST_COUNT}"); do
+            HTTP_CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 \
+              -X POST "${BASE_URL}/donations" \
+              -H "Content-Type: application/json" \
+              --data '{invalid-json')
+            if [[ "${HTTP_CODE}" =~ ^4[0-9][0-9]$ ]]; then
+              COUNT_4XX=$((COUNT_4XX + 1))
+            else
+              COUNT_OTHER=$((COUNT_OTHER + 1))
+            fi
+            sleep 0.5
+          done
+          echo "Resultado da rajada 4xx em POST /donations: 4xx=${COUNT_4XX}, outros=${COUNT_OTHER}, total=${REQUEST_COUNT}."
+          {
+            echo "### Chaos HTTP 4xx (donation-service)"
+            echo
+            printf -- '- Rota: `POST /donations` (JSON invalido)\n'
+            printf -- '- Respostas HTTP 4xx: `%s` / `%s`\n' "${COUNT_4XX}" "${REQUEST_COUNT}"
+            printf -- '- Outras respostas: `%s`\n' "${COUNT_OTHER}"
+            echo
+          } >> "${GITHUB_STEP_SUMMARY}"
+          if (( COUNT_4XX < 15 )); then
+            echo "ERRO: Volume insuficiente de respostas HTTP 4xx (${COUNT_4XX}/${REQUEST_COUNT}) para validar alerta." >&2
+            exit 1
+          fi
+
+  # =========================================================================
   # 5. SUMÁRIO CONSOLIDADO E PASSOS DE FAILBACK
   # =========================================================================
   execution-summary:
     name: Resumo consolidado DR / SRE
     if: always()
-    needs: [prepare-oke-endpoint, smoke-validation, chaos-experiment]
+    needs: [prepare-oke-endpoint, smoke-validation, chaos-experiment, chaos-4xx-alert]
     runs-on: ubuntu-latest
     steps:
       - name: Publicar resumo consolidado
@@ -501,6 +587,7 @@ jobs:
           PREP_STATUS: ${{ needs['prepare-oke-endpoint'].result }}
           SMOKE_STATUS: ${{ needs['smoke-validation'].result }}
           CHAOS_STATUS: ${{ needs['chaos-experiment'].result }}
+          CHAOS_4XX_STATUS: ${{ needs['chaos-4xx-alert'].result }}
           BASE_URL: ${{ needs['prepare-oke-endpoint'].outputs.base_url }}
         run: |
           set -u
@@ -513,6 +600,7 @@ jobs:
             printf '| Preparação OKE e Endpoint | `%s` (`%s`) |\n' "${PREP_STATUS:-ignorado}" "${BASE_URL:-n/a}"
             printf '| Validação HTTP / APM | `%s` |\n' "${SMOKE_STATUS:-ignorado}"
             printf '| Experimento Chaos (SRE Self-Healing) | `%s` |\n' "${CHAOS_STATUS:-ignorado}"
+            printf '| Experimento Chaos (Alerta HTTP 4xx) | `%s` |\n' "${CHAOS_4XX_STATUS:-ignorado}"
             echo
             if [[ "${OPERATION}" == "failover-eks-to-oke" ]]; then
               echo "### Passos de Failback Controlado (OCI -> AWS)"
